@@ -17,6 +17,14 @@
 `compact-manifest!` 去重（同 path 留最后一条）并按 path 升序原子重写（800 条 21 ms），流水线结束时调用一次。
 `generator` 和 `inputs` 可以是生成产物，构成多级链；不在 manifest 中的依赖即手写源头。
 
+### 并发
+
+- 写者（`record-artifact!`、`compact-manifest!`）持 `gen/manifest.rktd.lock` 的排他文件锁（`call-with-file-lock/timeout`，轮询退避，默认累计约 2 秒超时，`current-manifest-lock-max-delay` 可调）。
+- 锁放在独立文件上：compact 用 rename 替换 manifest 的 inode，锁挂在 manifest 上会随旧 inode 失效。
+- 读者不加锁：compact 的 rename 是原子的；追加写读到一半时，`read-manifest` 丢弃末尾不完整的一行，最后一个换行之前的内容损坏则报错。
+- 锁文件和 compact 的临时文件（`gen/rkttmp*`）不计入 unregistered。项目若提交 `gen/`，把 `gen/manifest.rktd.lock` 加进 `.gitignore`。
+- 验证：`tests/concurrency.rkt`，6 进程 × 100 条（单行约 5 KB）并发追加，同时 compact 10 次。无锁的旧实现丢 11–168 条，另有 10–30 条被两行拼接成哈希错误的条目，且所有进程退出码为 0。
+
 ## test-report（`lib/report.rkt`）
 
 ```racket

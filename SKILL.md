@@ -31,7 +31,7 @@ description: 项目编码风格规范：工具链可改、元编程与数据驱�
 - 流水线由声明式描述编排（阶段、依赖、缓存键），不写成命令串。
 - 生成产物管理：
   - **路径约定**：`gen/**` 或 `*.gen.*` 即生成产物，禁止手改（hook 拦截 Edit/Write）。
-  - **manifest**：生成器写出产物后调用 `record-artifact!` 登记到 `gen/manifest.rktd`（阶段、生成器、输入哈希、产物哈希）。登记只追加一行，流水线结束时调用一次 `compact-manifest!` 去重。多级生成时输入或生成器本身可以是生成产物，沿 manifest 可追溯到手写源头；改源头，再重跑流水线。
+  - **manifest**：生成器写出产物后调用 `record-artifact!` 登记到 `gen/manifest.rktd`（阶段、生成器、输入哈希、产物哈希）。登记只追加一行，流水线结束时调用一次 `compact-manifest!` 去重；写操作持文件锁，生成器可以并行运行。多级生成时输入或生成器本身可以是生成产物，沿 manifest 可追溯到手写源头；改源头，再重跑流水线。
   - **产物检查器**：流水线最后一级运行 `bin/check-manifest.rkt`，检出被手改（modified）、过期（stale）、缺失（missing）、未登记（unregistered）的产物。
   - 生成器必须幂等。
 - 元代码（检查器、分析器、生成器）与业务代码同等受测试和评审。

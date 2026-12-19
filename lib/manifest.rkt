@@ -4,8 +4,19 @@
 ;; record-artifact! 只追加（O(1)），compact-manifest! 去重并按 path 排序重写。
 ;; 条目格式见 reference/formats.md。
 ;; 依赖定制 Racket 的 racket/swisstable。
+;;
+;; 并发协议：
+;;   写者（record-artifact!、compact-manifest!）持 gen/manifest.rktd.lock 的排他文件锁。
+;;     锁在独立文件上，因为 compact 用 rename 替换 manifest 的 inode，锁不能挂在会被替换的文件上。
+;;     写者在拿到锁之后才打开 manifest，所以总是写到当前 inode。
+;;     哈希在锁外计算，锁内只做一次追加写，持锁时间与 manifest 大小无关（compact 除外）。
+;;   读者（read-manifest、hook、检查器）不加锁：
+;;     compact 经 rename 原子替换，读者看到旧文件或新文件；
+;;     追加写可能被读者读到一半，read-manifest 丢弃末尾不完整的那一行。
 (require racket/list racket/string racket/file racket/path racket/swisstable file/sha1)
-(provide manifest-rel
+(provide manifest-rel manifest-lock-rel manifest-internal-path?
+         current-manifest-lock-max-delay
+         parse-manifest-bytes
          generated-path?
          entry-ref entry-path entry-deps
          manifest-index index-ref index-count index-entries
@@ -15,8 +26,38 @@
          read-manifest record-artifact! compact-manifest!)
 
 (define manifest-rel "gen/manifest.rktd")
+(define manifest-lock-rel "gen/manifest.rktd.lock")
+
+;; 取锁等待：首次等 2 ms，每次翻倍，等待间隔达到该值即放弃（默认累计约 2 秒）
+(define current-manifest-lock-max-delay (make-parameter 2.0))
 
 ;; ---------- 纯计算 ----------
+
+;; manifest 机制自身的文件：manifest、锁文件、compact 原子写的临时文件（gen/rkttmp*）
+(define (manifest-internal-path? rel)
+  (or (equal? rel manifest-rel)
+      (equal? rel manifest-lock-rel)
+      (string-prefix? rel "gen/rkttmp")))
+
+;; 解析 manifest 字节。
+;; 最后一个换行之前的内容严格解析（损坏即报错）；
+;; 之后的尾部若能完整读出一个 datum 则收下（文件末尾缺换行），读不完整则视为并发追加中的半行，丢弃。
+(define (parse-manifest-bytes bs)
+  (define last-nl
+    (let loop ([i (sub1 (bytes-length bs))])
+      (cond [(< i 0) #f]
+            [(= (bytes-ref bs i) 10) i]
+            [else (loop (sub1 i))])))
+  (define head-end (if last-nl (add1 last-nl) 0))
+  (define (read-all in)
+    (let loop ([acc '()])
+      (define d (read in))
+      (if (eof-object? d) (reverse acc) (loop (cons d acc)))))
+  (define head (read-all (open-input-bytes (subbytes bs 0 head-end))))
+  (define tail
+    (with-handlers ([exn:fail:read? (λ (_) '())])
+      (read-all (open-input-bytes (subbytes bs head-end)))))
+  (append head tail))
 
 ;; rel：以 "/" 分隔的项目相对路径
 (define (generated-path? rel)
@@ -100,12 +141,24 @@
         (swisstable-set! cache k h)
         h)))
 
+;; 不加锁；末尾半行的处理见 parse-manifest-bytes
 (define (read-manifest root)
   (define f (build-path root manifest-rel))
-  (if (file-exists? f) (file->list f) '()))
+  (if (file-exists? f) (parse-manifest-bytes (file->bytes f)) '()))
+
+;; 持排他锁执行 thunk。超时抛 exn:fail。
+(define (with-manifest-lock root thunk)
+  (define lf (build-path root manifest-lock-rel))
+  (make-parent-directory* lf)
+  (call-with-file-lock/timeout
+   #f 'exclusive thunk
+   (λ () (error 'manifest "取 ~a 排他锁超时" lf))
+   #:lock-file lf
+   #:delay 0.002
+   #:max-delay (current-manifest-lock-max-delay)))
 
 ;; 供生成器调用：登记一个已写出的产物（路径均为项目相对路径）。
-;; 追加一行，一次 write-string 写出整条，O(1)，与 manifest 大小无关。
+;; 哈希在锁外算；锁内只追加一行，与 manifest 大小无关。
 (define (record-artifact! root
                           #:path path
                           #:stage stage
@@ -121,19 +174,24 @@
       (output-hash ,(h path))))
   (define line (let ([o (open-output-string)]) (write entry o) (newline o) (get-output-string o)))
   (define f (build-path root manifest-rel))
-  (make-parent-directory* f)
-  (call-with-output-file f #:exists 'append (λ (out) (write-string line out)))
+  (with-manifest-lock
+   root
+   (λ () (call-with-output-file f #:exists 'append (λ (out) (write-string line out)))))
   entry)
 
 ;; 去重（同 path 保留最后一条）并按 path 排序，原子重写。
-;; 返回 (values 压缩前条目数 压缩后条目数)。流水线结束时调用一次。
+;; 返回 (values 压缩前条目数 压缩后条目数)。
+;; 读、去重、重写都在排他锁内，期间的 record-artifact! 会等待；持锁时间与 manifest 大小成正比。
 (define (compact-manifest! root)
-  (define entries (read-manifest root))
-  (define kept (index-entries (manifest-index entries)))
-  (call-with-atomic-output-file
-   (build-path root manifest-rel)
-   (λ (out _tmp)
-     (for ([e (in-list kept)])
-       (write e out)
-       (newline out))))
-  (values (length entries) (length kept)))
+  (with-manifest-lock
+   root
+   (λ ()
+     (define entries (read-manifest root))
+     (define kept (index-entries (manifest-index entries)))
+     (call-with-atomic-output-file
+      (build-path root manifest-rel)
+      (λ (out _tmp)
+        (for ([e (in-list kept)])
+          (write e out)
+          (newline out))))
+     (values (length entries) (length kept)))))

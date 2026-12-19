@@ -2,7 +2,8 @@
 ;; 测试驱动：racket tests/run.rkt
 ;; 输出 reports/test-report.rktd 与 reports/test-report.md；有 fail/error 时 exit 1。
 (require racket/list racket/file racket/port racket/runtime-path compiler/find-exe json
-         "../lib/manifest.rkt" "../lib/report.rkt" "../bin/check-manifest.rkt")
+         "../lib/manifest.rkt" "../lib/report.rkt" "../bin/check-manifest.rkt"
+         "concurrency.rkt")
 
 (define-runtime-path here ".")
 (define hook (simplify-path (build-path here 'up "hooks" "guard-generated.rkt")))
@@ -101,6 +102,19 @@
                   (list roots (sort via string<?))))
     (check-case "manifest-index/later-wins" 'unit '(2)
                 (λ () (entry-ref (index-ref (manifest-index '(((path "x") (v 1)) ((path "x") (v 2)))) "x") 'v)))
+    (check-case "parse-manifest/torn-tail-dropped" 'unit '("a" "b")
+                (λ () (map entry-path (parse-manifest-bytes #"((path \"a\"))\n((path \"b\"))\n((path \"c\") (sta"))))
+    (check-case "parse-manifest/complete-tail-kept" 'unit '("a" "b")
+                (λ () (map entry-path (parse-manifest-bytes #"((path \"a\"))\n((path \"b\"))"))))
+    (check-case "parse-manifest/empty" 'unit '()
+                (λ () (parse-manifest-bytes #"")))
+    (check-case "parse-manifest/corrupt-middle-raises" 'unit 'raised
+                (λ () (with-handlers ([exn:fail:read? (λ (_) 'raised)])
+                        (parse-manifest-bytes #"((path \"a\"))\n((path \"b\"\n((path \"c\"))\n"))))
+    (check-case "manifest-internal-path?" 'unit '(#t #t #t #f #f)
+                (λ () (map manifest-internal-path?
+                           '("gen/manifest.rktd" "gen/manifest.rktd.lock" "gen/rkttmp123"
+                             "gen/l1/manifest.rktd" "gen/a.rktd"))))
     (check-case "index-entries/sorted-dedup" 'unit '("a" "b" "c")
                 (λ () (map entry-path
                            (index-entries (manifest-index '(((path "c")) ((path "a")) ((path "b")) ((path "a"))))))))
@@ -237,7 +251,22 @@
                           (car (blocked-field d 'via-total))
                           (length (blocked-field d 'via))
                           (< (bytes-length (string->bytes/utf-8 (caddr res))) 4096)))
-                  (λ () (delete-directory/files r)))))))
+                  (λ () (delete-directory/files r)))))
+   ;; 锁文件与 compact 临时文件不算 unregistered
+   (check-case "check/ignores-lock-and-tmp" 'pipeline all-ok
+               (λ () (with-project
+                      (λ (r)
+                        (put! r "gen/manifest.rktd.lock" "")
+                        (put! r "gen/rkttmp1797" "")
+                        (statuses (check-root r))))))
+   ;; 6 进程 × 100 条（单行约 5 KB）并发追加，同时 compact 10 次：退出码全 0，600 条全部登记且 ok
+   (check-case "concurrency/append-and-compact" 'pipeline
+               `(#t ,(* n-writers n-per-writer) ,(* n-writers n-per-writer) 0)
+               (λ ()
+                 (define d (cdr (run-concurrency)))
+                 (define (f k) (cadr (assq k d)))
+                 (list (andmap zero? (cdr (assq 'exit-codes d)))
+                       (f 'unique) (f 'ok) (f 'unregistered))))))
 
 (module+ main
   (define rep (report-datum "how-to-generate-programs" (append unit-cases component-cases pipeline-cases)))

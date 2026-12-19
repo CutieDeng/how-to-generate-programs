@@ -45,7 +45,7 @@
      (for/list ([e (in-list (index-entries index))])
        (check-entry root e cache))
      (for/list ([f (in-list (sort (gen-files root) string<?))]
-                #:unless (equal? f manifest-rel)
+                #:unless (manifest-internal-path? f)
                 #:unless (index-ref index f))
        `((path ,f) (status unregistered) (detail)))))
   (define (n s) (count (λ (i) (eq? (cadr (assq 'status i)) s)) items))

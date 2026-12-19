@@ -26,6 +26,8 @@ The rules themselves are in [SKILL.md](SKILL.md), 75 lines. Data formats are in 
 
 The hook only does anything in a project that has `gen/manifest.rktd`, so it is safe to register globally. Measured on macOS with Racket 9.3 CS and precompiled modules, a call takes about 70 ms (median of 10 runs).
 
+Generators can run in parallel. `record-artifact!` and `compact-manifest!` take an exclusive lock on `gen/manifest.rktd.lock`, a separate file, because compaction replaces the manifest by renaming over it. Readers don't lock: the rename is atomic, and `read-manifest` drops a half-written last line. [tests/concurrency.rkt](tests/concurrency.rkt) runs 6 processes appending 100 entries each while another compacts 10 times. Without the lock, 11 to 168 entries went missing and 10 to 30 came back with the wrong hash, spliced from two interleaved lines, and every process still exited with 0. With the lock, all 600 entries come back intact. If you commit `gen/`, add `gen/manifest.rktd.lock` to `.gitignore`.
+
 ## Requirements
 
 The tools need the custom Racket 9.3 CS build this was written against. `lib/manifest.rkt` uses `racket/swisstable`, and the rules in SKILL.md also refer to `racket/sek`, `racket/omap` and `racket/compare`. None of these ship with upstream Racket, so on a stock install the modules fail to load.
@@ -34,11 +36,11 @@ Numbers from the switch to these structures (best of 3 runs, [bench/scalebench.r
 
 | | before | after |
 |---|---|---|
-| `record-artifact!` × 800 | 8687 ms | 67 ms |
+| `record-artifact!` × 800 | 8687 ms | 78 ms |
 | `trace`, 20,000-node chain | 9.3 ms | 5.0 ms |
 | test report, 50,000 cases | 3.6 ms | 1.3 ms |
 | `trace`, 60×60 layered DAG | 13.9 ms | 14.7 ms |
-| `check-manifest`, 800 files | 66 ms | 43 ms |
+| `check-manifest`, 800 files | 66 ms | 34 ms |
 
 The DAG row is within run-to-run noise (a second run gave 13.3 ms). `check-manifest` got faster because each file is now hashed once per check: the benchmark asks for 2,400 hashes over 802 distinct files. Most of the `record-artifact!` gain comes from appending instead of rewriting the file, not from the data structure. `trace` keeps a plain list as its work stack: a `mutable-sek` was 3.4 times slower for pure push and pop.
 
@@ -82,7 +84,7 @@ Check a project. It prints a `manifest-check` datum and exits with 1 if any entr
 racket bin/check-manifest.rkt /path/to/project
 ```
 
-Run the skill's own tests. This writes `reports/test-report.rktd` and a Markdown version generated from it. There are 30 cases right now and all of them pass.
+Run the skill's own tests. This writes `reports/test-report.rktd` and a Markdown version generated from it. There are 37 cases right now and all of them pass.
 
 ```sh
 racket tests/run.rkt
@@ -125,6 +127,8 @@ MIT. See [LICENSE](LICENSE).
 
 hook 只在有 `gen/manifest.rktd` 的项目里起作用，其他项目直接放行，所以可以全局注册。在 macOS、Racket 9.3 CS、模块预编译的条件下，单次调用约 70 ms（10 次取中位数）。
 
+生成器可以并行跑。`record-artifact!` 和 `compact-manifest!` 写之前先拿 `gen/manifest.rktd.lock` 的排他锁。锁单独放一个文件，是因为 compact 用 rename 覆盖 manifest，锁挂在 manifest 上会跟着旧文件一起失效。读的一方不加锁：rename 是原子的，`read-manifest` 碰到写了一半的最后一行会直接丢掉。[tests/concurrency.rkt](tests/concurrency.rkt) 用 6 个进程各追加 100 条，同时另一个进程 compact 10 次。没加锁时丢了 11 到 168 条，另有 10 到 30 条被两行交错拼成了哈希错误的条目，而所有进程的退出码都是 0。加锁之后 600 条一条不差。如果项目会提交 `gen/`，记得把 `gen/manifest.rktd.lock` 加进 `.gitignore`。
+
 ## 运行环境
 
 工具依赖编写时使用的定制版 Racket 9.3 CS。`lib/manifest.rkt` 用到 `racket/swisstable`，SKILL.md 的规则里还提到 `racket/sek`、`racket/omap`、`racket/compare`。这些模块上游 Racket 都没有，装的是标准版的话，模块会加载失败。
@@ -133,11 +137,11 @@ hook 只在有 `gen/manifest.rktd` 的项目里起作用，其他项目直接放
 
 | | 改前 | 改后 |
 |---|---|---|
-| `record-artifact!` 800 次 | 8687 ms | 67 ms |
+| `record-artifact!` 800 次 | 8687 ms | 78 ms |
 | `trace`，2 万节点的链 | 9.3 ms | 5.0 ms |
 | 测试报告，5 万个用例 | 3.6 ms | 1.3 ms |
 | `trace`，60×60 分层 DAG | 13.9 ms | 14.7 ms |
-| `check-manifest`，800 个文件 | 66 ms | 43 ms |
+| `check-manifest`，800 个文件 | 66 ms | 34 ms |
 
 DAG 那一行的差异在两次运行之间的波动范围内（第二次运行是 13.3 ms）。`check-manifest` 变快是因为一次检查里每个文件只算一次哈希：基准里 2400 次哈希请求只涉及 802 个不同文件。`record-artifact!` 的提升主要来自把整文件重写改成追加，和数据结构关系不大。`trace` 的工作栈仍然用普通 list：只做 push 和 pop 时，`mutable-sek` 慢 3.4 倍。
 
@@ -181,7 +185,7 @@ cd how-to-generate-programs && raco make lib/*.rkt hooks/*.rkt bin/*.rkt tests/*
 racket bin/check-manifest.rkt /path/to/project
 ```
 
-跑 skill 自己的测试，结果写到 `reports/test-report.rktd`，同目录下还有一份由它生成的 Markdown。目前 30 个用例，全部通过。
+跑 skill 自己的测试，结果写到 `reports/test-report.rktd`，同目录下还有一份由它生成的 Markdown。目前 37 个用例，全部通过。
 
 ```sh
 racket tests/run.rkt
