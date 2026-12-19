@@ -18,7 +18,7 @@
     [(not (and rel (generated-path? rel))) #f]
     [else
      (define index (manifest-index (read-manifest root)))
-     (define e (hash-ref index rel #f))
+     (define e (index-ref index rel))
      (define-values (roots via) (if e (trace index rel) (values '() '())))
      `(blocked-edit
        (path ,rel)

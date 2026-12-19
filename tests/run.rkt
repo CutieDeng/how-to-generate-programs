@@ -96,7 +96,19 @@
                   (define-values (roots via) (trace idx "a"))
                   (list roots (sort via string<?))))
     (check-case "manifest-index/later-wins" 'unit '(2)
-                (λ () (entry-ref (hash-ref (manifest-index '(((path "x") (v 1)) ((path "x") (v 2)))) "x") 'v))))))
+                (λ () (entry-ref (index-ref (manifest-index '(((path "x") (v 1)) ((path "x") (v 2)))) "x") 'v)))
+    (check-case "index-entries/sorted-dedup" 'unit '("a" "b" "c")
+                (λ () (map entry-path
+                           (index-entries (manifest-index '(((path "c")) ((path "a")) ((path "b")) ((path "a"))))))))
+    (check-case "summarize/single-pass" 'unit
+                '(((pass 2) (fail 1) (error 0) (skip 1))
+                  ((unit (pass 1) (fail 1) (error 0) (skip 0))
+                   (project (pass 0) (fail 0) (error 0) (skip 1))))
+                (λ ()
+                  (define-values (total per-level)
+                    (summarize '(((level unit) (status pass)) ((level unit) (status fail))
+                                 ((level project) (status skip)) ((level other) (status pass)))))
+                  (list total per-level))))))
 
 (define all-ok
   '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" ok) ("gen/meta/g2.rkt" ok)))
@@ -125,13 +137,24 @@
                '(("gen/l1/api.rktd" missing) ("gen/l2/client.rkt" missing) ("gen/meta/g2.rkt" ok))
                (λ () (with-project (λ (r) (delete-file (build-path r "data/s.rktd"))
                                      (statuses (check-root r))))))
-   (check-case "record/replace-same-path" 'component 3
+   ;; 重复登记：只追加；索引取最后一条；检查器报 superseded；压缩后去重、排序、检查仍全 ok
+   (check-case "record/append-then-compact" 'component
+               '(4 "1.1" 1 4 3 0 ("gen/l1/api.rktd" "gen/l2/client.rkt" "gen/meta/g2.rkt") #t)
                (λ () (with-project
                       (λ (r)
                         (record-artifact! r #:path "gen/l1/api.rktd" #:stage 'l1-api
                                           #:generator "tools/g1.rkt" #:generator-version "1.1"
                                           #:inputs '("data/s.rktd"))
-                        (length (read-manifest r))))))))
+                        (define n-before (length (read-manifest r)))
+                        (define ver (cadr (entry-ref (index-ref (manifest-index (read-manifest r))
+                                                                "gen/l1/api.rktd")
+                                                     'generator)))
+                        (define (superseded) (cadr (assq 'superseded (cdr (assq 'summary (cdr (check-root r)))))))
+                        (define sup-before (superseded))
+                        (define-values (a b) (compact-manifest! r))
+                        (list n-before ver sup-before a b (superseded)
+                              (map entry-path (read-manifest r))
+                              (equal? (statuses (check-root r)) all-ok))))))))
 
 (define (edit-input root rel #:tool [tool "Edit"])
   (hasheq 'hook_event_name "PreToolUse" 'tool_name tool 'cwd (path->string root)

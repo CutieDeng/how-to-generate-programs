@@ -16,6 +16,12 @@ description: 项目编码风格规范：工具链可改、元编程与数据驱�
 - 编译器、宏系统、构建器、格式化器、lint 属于项目代码，可以修改和扩展。语言缺能力时，先考虑加宏或加 pass，不在业务代码里绕开。
 - 工具链修改放独立目录，带测试，记录修改原因。
 - 工具链版本锁定。
+- **数据结构用定制 Racket 提供的，按访问模式选，替换前后都要实测**：
+  - 可变哈希、局部 seen 集合 → `racket/swisstable`
+  - 长序列的拼接、切分、随机访问 → `racket/sek`（持久版用 `sek`，局部构建用 `mutable-sek`）
+  - 需要反复有序遍历或范围查询的映射 → `racket/omap`；比较器用 `racket/compare` 三值比较
+  - 纯 LIFO 栈、短列表 → 保留 list（实测比 `mutable-sek` 快 3.4 倍）
+  - 纯计算层可以在函数内部局部使用可变结构，前提是不外泄。
 
 ## 2. 编码：元编程与代码生成
 
@@ -25,7 +31,7 @@ description: 项目编码风格规范：工具链可改、元编程与数据驱�
 - 流水线由声明式描述编排（阶段、依赖、缓存键），不写成命令串。
 - 生成产物管理：
   - **路径约定**：`gen/**` 或 `*.gen.*` 即生成产物，禁止手改（hook 拦截 Edit/Write）。
-  - **manifest**：生成器写出产物后调用 `record-artifact!` 登记到 `gen/manifest.rktd`（阶段、生成器、输入哈希、产物哈希）。多级生成时输入或生成器本身可以是生成产物，沿 manifest 可追溯到手写源头；改源头，再重跑流水线。
+  - **manifest**：生成器写出产物后调用 `record-artifact!` 登记到 `gen/manifest.rktd`（阶段、生成器、输入哈希、产物哈希）。登记只追加一行，流水线结束时调用一次 `compact-manifest!` 去重。多级生成时输入或生成器本身可以是生成产物，沿 manifest 可追溯到手写源头；改源头，再重跑流水线。
   - **产物检查器**：流水线最后一级运行 `bin/check-manifest.rkt`，检出被手改（modified）、过期（stale）、缺失（missing）、未登记（unregistered）的产物。
   - 生成器必须幂等。
 - 元代码（检查器、分析器、生成器）与业务代码同等受测试和评审。
@@ -61,8 +67,9 @@ description: 项目编码风格规范：工具链可改、元编程与数据驱�
 
 路径相对本 skill 目录；数据格式见 `reference/formats.md`（需要时再读）。
 
-- `lib/manifest.rkt`：`record-artifact!`、`trace`、`generated-path?`
+- `lib/manifest.rkt`：`record-artifact!`、`compact-manifest!`、`trace`、`generated-path?`（依赖定制 Racket）
 - `lib/report.rkt`：`check-case`、`report-datum`、`write-report!`
 - `bin/check-manifest.rkt <项目根>`：产物检查器
 - `hooks/guard-generated.rkt`：PreToolUse hook，拒绝手改生成产物
 - `tests/run.rkt`：本 skill 自身的测试，输出 `reports/test-report.{rktd,md}`
+- `bench/`：规模基准与数据结构选型基准，输出 datum

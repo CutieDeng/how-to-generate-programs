@@ -35,18 +35,21 @@
       '()))
 
 (define (check-root root)
-  (define index (manifest-index (read-manifest root)))
+  (define entries (read-manifest root))
+  (define index (manifest-index entries))
   (define items
     (append
-     (for/list ([e (in-list (sort (hash-values index) string<? #:key entry-path))])
+     (for/list ([e (in-list (index-entries index))])
        (check-entry root e))
      (for/list ([f (in-list (sort (gen-files root) string<?))]
                 #:unless (equal? f manifest-rel)
-                #:unless (hash-ref index f #f))
+                #:unless (index-ref index f))
        `((path ,f) (status unregistered) (detail)))))
   (define (n s) (count (λ (i) (eq? (cadr (assq 'status i)) s)) items))
   `(manifest-check
-    (summary ,@(for/list ([s '(ok modified stale missing unregistered)]) (list s (n s))))
+    (summary ,@(for/list ([s '(ok modified stale missing unregistered)]) (list s (n s)))
+             ;; 被同 path 后续条目覆盖的旧条目数；>0 时可运行 compact-manifest!
+             (superseded ,(- (length entries) (index-count index))))
     (items ,@items)))
 
 (module+ main

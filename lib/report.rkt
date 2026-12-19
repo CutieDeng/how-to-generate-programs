@@ -1,7 +1,7 @@
 #lang racket/base
 ;; 结构化测试报告：用例记录 -> test-report datum -> .rktd / .md
 ;; 格式见 reference/formats.md。其他语言的测试框架通过适配器输出同一 datum。
-(require racket/list racket/string racket/pretty racket/file)
+(require racket/list racket/string racket/pretty racket/file racket/fixnum)
 (provide check-case summarize report-datum report->markdown write-report! report-failed?)
 
 (define levels '(unit component pipeline project))
@@ -21,16 +21,30 @@
 
 (define (field c k) (cadr (assq k c)))
 
-(define (count-by cases)
-  (for/list ([s (in-list statuses)])
-    (list s (count (λ (c) (eq? (field c 'status) s)) cases))))
+(define (level-index l)
+  (case l [(unit) 0] [(component) 1] [(pipeline) 2] [(project) 3] [else #f]))
+(define (status-index s)
+  (case s [(pass) 0] [(fail) 1] [(error) 2] [(skip) 3] [else #f]))
 
+;; 单遍计数：4 层级 × 4 状态 = 16 格 fxvector，外加 4 格合计。
+;; 层级不在 levels 内的用例只计入合计。
 (define (summarize cases)
-  (values (count-by cases)
-          (for*/list ([l (in-list levels)]
-                      [cs (in-value (filter (λ (c) (eq? (field c 'level) l)) cases))]
-                      #:unless (null? cs))
-            (cons l (count-by cs)))))
+  (define grid (make-fxvector 16 0))
+  (define total (make-fxvector 4 0))
+  (for ([c (in-list cases)])
+    (define s (status-index (field c 'status)))
+    (when s
+      (fxvector-set! total s (fx+ 1 (fxvector-ref total s)))
+      (define l (level-index (field c 'level)))
+      (when l
+        (define k (fx+ (fx* l 4) s))
+        (fxvector-set! grid k (fx+ 1 (fxvector-ref grid k))))))
+  (define (counts get)
+    (for/list ([s (in-list statuses)] [i (in-naturals)]) (list s (get i))))
+  (values (counts (λ (i) (fxvector-ref total i)))
+          (for/list ([l (in-list levels)] [li (in-naturals)]
+                     #:unless (for/and ([i 4]) (fx= 0 (fxvector-ref grid (fx+ (fx* li 4) i)))))
+            (cons l (counts (λ (i) (fxvector-ref grid (fx+ (fx* li 4) i))))))))
 
 (define (report-datum suite cases)
   (define-values (total per-level) (summarize cases))

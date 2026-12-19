@@ -14,17 +14,33 @@ The name borrows from *How to Design Programs*, but this isn't about the design 
 - Code has three layers. Pure functions at the bottom, components in the middle that own state and caches, and an orchestration layer on top that configures components, connects them and runs `main`. Dependencies point downward only.
 - Tests are driven from Racket, not shell scripts. A test run produces a `.rktd` report with one record per case, rolled up by layer. Test frameworks in other languages are expected to emit the same datum.
 
-The rules themselves are in [SKILL.md](SKILL.md), 68 lines. Data formats are in [reference/formats.md](reference/formats.md).
+The rules themselves are in [SKILL.md](SKILL.md), 75 lines. Data formats are in [reference/formats.md](reference/formats.md).
 
 ## Keeping generated files generated
 
 "Don't edit generated code" is easy to write down and easy to ignore, for people and for models. The skill handles it in three parts.
 
 1. A path convention. Anything under `gen/` or named `*.gen.*` is generated.
-2. A manifest. After writing a file, a generator calls `record-artifact!`, which adds an entry to `gen/manifest.rktd` with the stage, the generator, input hashes and the output hash. Inputs and even generators can be generated files themselves, so a file can be traced back through several stages to the hand-written sources.
+2. A manifest. After writing a file, a generator calls `record-artifact!`, which appends an entry to `gen/manifest.rktd` with the stage, the generator, input hashes and the output hash. `compact-manifest!` drops superseded entries once the pipeline is done. Inputs and even generators can be generated files themselves, so a file can be traced back through several stages to the hand-written sources.
 3. Enforcement. A `PreToolUse` hook blocks Claude's Edit and Write on generated paths, and its error message lists the source files to change instead. The hook can't see `sed -i` or a person editing in their own editor, so `bin/check-manifest.rkt` rehashes everything and reports files that are modified, stale, missing or unregistered.
 
-The hook only does anything in a project that has `gen/manifest.rktd`, so it is safe to register globally. Measured on macOS with Racket 9.3 CS and precompiled modules, a call takes about 68 ms (median of 10 runs).
+The hook only does anything in a project that has `gen/manifest.rktd`, so it is safe to register globally. Measured on macOS with Racket 9.3 CS and precompiled modules, a call takes about 70 ms (median of 10 runs).
+
+## Requirements
+
+The tools need the custom Racket 9.3 CS build this was written against. `lib/manifest.rkt` uses `racket/swisstable`, and the rules in SKILL.md also refer to `racket/sek`, `racket/omap` and `racket/compare`. None of these ship with upstream Racket, so on a stock install the modules fail to load.
+
+Numbers from the switch to these structures (best of 3 runs, [bench/scalebench.rkt](bench/scalebench.rkt)):
+
+| | before | after |
+|---|---|---|
+| `record-artifact!` × 800 | 8687 ms | 67 ms |
+| `trace`, 20,000-node chain | 9.3 ms | 5.0 ms |
+| test report, 50,000 cases | 3.6 ms | 1.3 ms |
+| `trace`, 60×60 layered DAG | 13.9 ms | 14.7 ms |
+| `check-manifest`, 800 files | 66 ms | 64 ms |
+
+The last two rows are within run-to-run noise; a second run gave 13.3 ms and 63 ms. Most of the `record-artifact!` gain comes from appending instead of rewriting the file, not from the data structure. `trace` keeps a plain list as its work stack: a `mutable-sek` was 3.4 times slower for pure push and pop.
 
 ## Install
 
@@ -55,6 +71,9 @@ A generator registers its output after writing it. Paths are relative to the pro
                   #:generator "tools/gen-api.rkt"
                   #:generator-version "1.0"
                   #:inputs '("data/api-schema.rktd"))
+
+;; once, after the last stage
+(compact-manifest! root)
 ```
 
 Check a project. It prints a `manifest-check` datum and exits with 1 if any entry is not `ok`:
@@ -63,7 +82,7 @@ Check a project. It prints a `manifest-check` datum and exits with 1 if any entr
 racket bin/check-manifest.rkt /path/to/project
 ```
 
-Run the skill's own tests. This writes `reports/test-report.rktd` and a Markdown version generated from it. There are 25 cases right now and all of them pass.
+Run the skill's own tests. This writes `reports/test-report.rktd` and a Markdown version generated from it. There are 27 cases right now and all of them pass.
 
 ```sh
 racket tests/run.rkt
@@ -72,8 +91,7 @@ racket tests/run.rkt
 ## Not done yet
 
 - No adapters for pytest, gtest, `go test` and the like. The report format they should produce is specified, but nothing is implemented.
-- `record-artifact!` reads and rewrites the whole manifest on every call. Performance on large manifests has not been measured.
-- Only tested with Racket 9.3 CS on macOS.
+- Only tested with the custom Racket 9.3 CS build on macOS.
 
 ## License
 
@@ -95,17 +113,33 @@ MIT. See [LICENSE](LICENSE).
 - 代码分三层。最底下是纯函数；中间是组件，持有状态和缓存；最上面是编排层，负责配置组件、连接组件、跑 `main`。依赖只能往下指。
 - 测试用 Racket 驱动，不写 shell 脚本。每次测试输出一份 `.rktd` 报告，每个用例一条记录，按层汇总。其他语言的测试框架也输出同样的 datum。
 
-规则原文在 [SKILL.md](SKILL.md)，68 行。数据格式见 [reference/formats.md](reference/formats.md)。
+规则原文在 [SKILL.md](SKILL.md)，75 行。数据格式见 [reference/formats.md](reference/formats.md)。
 
 ## 生成产物的保护
 
 "不要手改生成代码"这句话写起来容易，人和模型都经常不当回事。这里分三部分处理。
 
 1. 路径约定。`gen/` 下的文件和名字形如 `*.gen.*` 的文件都算生成产物。
-2. manifest。生成器写完文件后调用 `record-artifact!`，往 `gen/manifest.rktd` 里记一条：阶段、生成器、输入哈希、产物哈希。输入可以是别的生成产物，生成器本身也可以是生成出来的，所以一个文件能沿着多级一路追到手写的源头。
+2. manifest。生成器写完文件后调用 `record-artifact!`，往 `gen/manifest.rktd` 末尾追加一条：阶段、生成器、输入哈希、产物哈希。流水线跑完后调用 `compact-manifest!`，去掉被覆盖的旧条目。输入可以是别的生成产物，生成器本身也可以是生成出来的，所以一个文件能沿着多级一路追到手写的源头。
 3. 强制检查。`PreToolUse` hook 拦下 Claude 对生成路径的 Edit 和 Write，报错信息里直接列出应该去改哪些源文件。hook 看不到 `sed -i`，也看不到人在自己编辑器里的修改，所以另有 `bin/check-manifest.rkt` 重新算一遍哈希，报出被手改、已过期、缺失和未登记的文件。
 
-hook 只在有 `gen/manifest.rktd` 的项目里起作用，其他项目直接放行，所以可以全局注册。在 macOS、Racket 9.3 CS、模块预编译的条件下，单次调用约 68 ms（10 次取中位数）。
+hook 只在有 `gen/manifest.rktd` 的项目里起作用，其他项目直接放行，所以可以全局注册。在 macOS、Racket 9.3 CS、模块预编译的条件下，单次调用约 70 ms（10 次取中位数）。
+
+## 运行环境
+
+工具依赖编写时使用的定制版 Racket 9.3 CS。`lib/manifest.rkt` 用到 `racket/swisstable`，SKILL.md 的规则里还提到 `racket/sek`、`racket/omap`、`racket/compare`。这些模块上游 Racket 都没有，装的是标准版的话，模块会加载失败。
+
+换成这些数据结构前后的数字（3 次取最小值，[bench/scalebench.rkt](bench/scalebench.rkt)）：
+
+| | 改前 | 改后 |
+|---|---|---|
+| `record-artifact!` 800 次 | 8687 ms | 67 ms |
+| `trace`，2 万节点的链 | 9.3 ms | 5.0 ms |
+| 测试报告，5 万个用例 | 3.6 ms | 1.3 ms |
+| `trace`，60×60 分层 DAG | 13.9 ms | 14.7 ms |
+| `check-manifest`，800 个文件 | 66 ms | 64 ms |
+
+最后两行的差异在两次运行之间的波动范围内，第二次运行分别是 13.3 ms 和 63 ms。`record-artifact!` 的提升主要来自把整文件重写改成追加，和数据结构关系不大。`trace` 的工作栈仍然用普通 list：只做 push 和 pop 时，`mutable-sek` 慢 3.4 倍。
 
 ## 安装
 
@@ -136,6 +170,9 @@ cd how-to-generate-programs && raco make lib/*.rkt hooks/*.rkt bin/*.rkt tests/*
                   #:generator "tools/gen-api.rkt"
                   #:generator-version "1.0"
                   #:inputs '("data/api-schema.rktd"))
+
+;; 最后一级跑完后调用一次
+(compact-manifest! root)
 ```
 
 检查一个项目。输出 `manifest-check` datum，只要有一项不是 `ok` 就以 1 退出：
@@ -144,7 +181,7 @@ cd how-to-generate-programs && raco make lib/*.rkt hooks/*.rkt bin/*.rkt tests/*
 racket bin/check-manifest.rkt /path/to/project
 ```
 
-跑 skill 自己的测试，结果写到 `reports/test-report.rktd`，同目录下还有一份由它生成的 Markdown。目前 25 个用例，全部通过。
+跑 skill 自己的测试，结果写到 `reports/test-report.rktd`，同目录下还有一份由它生成的 Markdown。目前 27 个用例，全部通过。
 
 ```sh
 racket tests/run.rkt
@@ -153,8 +190,7 @@ racket tests/run.rkt
 ## 还没做的
 
 - 还没有 pytest、gtest、`go test` 这类框架的适配器。它们应该输出什么格式已经定了，代码一行没写。
-- `record-artifact!` 每次调用都会把整个 manifest 读一遍再重写。manifest 很大时性能如何，没测过。
-- 只在 macOS 上的 Racket 9.3 CS 测过。
+- 只在 macOS 上的定制版 Racket 9.3 CS 测过。
 
 ## 许可证
 

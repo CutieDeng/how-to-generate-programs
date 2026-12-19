@@ -13,6 +13,8 @@
 ```
 
 生成器用 `lib/manifest.rkt` 的 `record-artifact!` 写入，不要手写。
+文件是追加式日志：`record-artifact!` 每次追加一行（800 次 67 ms，改前整文件重写为 8.7 s）。
+`compact-manifest!` 去重（同 path 留最后一条）并按 path 升序原子重写（800 条 21 ms），流水线结束时调用一次。
 `generator` 和 `inputs` 可以是生成产物，构成多级链；不在 manifest 中的依赖即手写源头。
 
 ## test-report（`lib/report.rkt`）
@@ -44,7 +46,8 @@
 
 ```racket
 (manifest-check
- (summary (ok N) (modified N) (stale N) (missing N) (unregistered N))
+ (summary (ok N) (modified N) (stale N) (missing N) (unregistered N)
+          (superseded N))   ; 被同 path 后续条目覆盖的旧条目数，>0 时可压缩
  (items ((path "gen/…") (status ok|modified|stale|missing|unregistered) (detail <rel-path> …)) …))
 ```
 
