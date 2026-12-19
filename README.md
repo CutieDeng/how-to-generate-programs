@@ -1,0 +1,155 @@
+# how-to-generate-programs
+
+[中文](#中文)
+
+A Claude Code skill with coding conventions for projects built around code generation, plus a few Racket tools that enforce the rules a document can't.
+
+The name borrows from *How to Design Programs*, but this isn't about the design recipe. The idea is that you write data and generators, and most of the code comes out of them.
+
+## What the skill asks for
+
+- The compiler, macros, build scripts and linters are project code. Change them when the language is missing something, instead of working around it in application code.
+- Each fact (a schema, an interface, an error code) is defined once, as data. If a structure shows up a third time, write a generator for it.
+- Generation runs as a staged pipeline: check the data, analyze it, generate, check the output. Each stage writes data to disk that you can diff and rerun on its own.
+- Code has three layers. Pure functions at the bottom, components in the middle that own state and caches, and an orchestration layer on top that configures components, connects them and runs `main`. Dependencies point downward only.
+- Tests are driven from Racket, not shell scripts. A test run produces a `.rktd` report with one record per case, rolled up by layer. Test frameworks in other languages are expected to emit the same datum.
+
+The rules themselves are in [SKILL.md](SKILL.md), 68 lines. Data formats are in [reference/formats.md](reference/formats.md).
+
+## Keeping generated files generated
+
+"Don't edit generated code" is easy to write down and easy to ignore, for people and for models. The skill handles it in three parts.
+
+1. A path convention. Anything under `gen/` or named `*.gen.*` is generated.
+2. A manifest. After writing a file, a generator calls `record-artifact!`, which adds an entry to `gen/manifest.rktd` with the stage, the generator, input hashes and the output hash. Inputs and even generators can be generated files themselves, so a file can be traced back through several stages to the hand-written sources.
+3. Enforcement. A `PreToolUse` hook blocks Claude's Edit and Write on generated paths, and its error message lists the source files to change instead. The hook can't see `sed -i` or a person editing in their own editor, so `bin/check-manifest.rkt` rehashes everything and reports files that are modified, stale, missing or unregistered.
+
+The hook only does anything in a project that has `gen/manifest.rktd`, so it is safe to register globally. Measured on macOS with Racket 9.3 CS and precompiled modules, a call takes about 68 ms (median of 10 runs).
+
+## Install
+
+```sh
+git clone git@github.com:CutieDeng/how-to-generate-programs.git
+ln -s "$PWD/how-to-generate-programs" ~/.claude/skills/how-to-generate-programs
+cd how-to-generate-programs && raco make lib/*.rkt hooks/*.rkt bin/*.rkt tests/*.rkt
+```
+
+To turn on the hook, add this to `~/.claude/settings.json`:
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+  "hooks": [{"type": "command",
+             "command": "racket ~/.claude/skills/how-to-generate-programs/hooks/guard-generated.rkt"}]}]}}
+```
+
+## Using the tools
+
+A generator registers its output after writing it. Paths are relative to the project root:
+
+```racket
+(require "path/to/how-to-generate-programs/lib/manifest.rkt")
+
+(record-artifact! root
+                  #:path "gen/l1/api.rktd"
+                  #:stage 'l1-api
+                  #:generator "tools/gen-api.rkt"
+                  #:generator-version "1.0"
+                  #:inputs '("data/api-schema.rktd"))
+```
+
+Check a project. It prints a `manifest-check` datum and exits with 1 if any entry is not `ok`:
+
+```sh
+racket bin/check-manifest.rkt /path/to/project
+```
+
+Run the skill's own tests. This writes `reports/test-report.rktd` and a Markdown version generated from it. There are 25 cases right now and all of them pass.
+
+```sh
+racket tests/run.rkt
+```
+
+## Not done yet
+
+- No adapters for pytest, gtest, `go test` and the like. The report format they should produce is specified, but nothing is implemented.
+- `record-artifact!` reads and rewrites the whole manifest on every call. Performance on large manifests has not been measured.
+- Only tested with Racket 9.3 CS on macOS.
+- No license yet.
+
+---
+
+## 中文
+
+这是一个 Claude Code skill，给以代码生成为核心的项目定编码规范。另外附带几个 Racket 小工具，把文档管不住的那几条规则落到检查上。
+
+名字取自 *How to Design Programs*，但内容和 design recipe 无关。这里的思路是：人写数据和生成器，大部分代码由它们生成。
+
+## 规范要求什么
+
+- 编译器、宏、构建脚本、lint 都算项目代码。语言缺能力就去改它们，别在业务代码里绕。
+- 每个事实（schema、接口、错误码）只用数据定义一次。同一个结构第三次出现时，写生成器。
+- 生成按阶段跑：先检查数据，再分析，然后生成，最后检查产物。每一级都把数据落盘，能 diff，也能单独重跑。
+- 代码分三层。最底下是纯函数；中间是组件，持有状态和缓存；最上面是编排层，负责配置组件、连接组件、跑 `main`。依赖只能往下指。
+- 测试用 Racket 驱动，不写 shell 脚本。每次测试输出一份 `.rktd` 报告，每个用例一条记录，按层汇总。其他语言的测试框架也输出同样的 datum。
+
+规则原文在 [SKILL.md](SKILL.md)，68 行。数据格式见 [reference/formats.md](reference/formats.md)。
+
+## 生成产物的保护
+
+"不要手改生成代码"这句话写起来容易，人和模型都经常不当回事。这里分三部分处理。
+
+1. 路径约定。`gen/` 下的文件和名字形如 `*.gen.*` 的文件都算生成产物。
+2. manifest。生成器写完文件后调用 `record-artifact!`，往 `gen/manifest.rktd` 里记一条：阶段、生成器、输入哈希、产物哈希。输入可以是别的生成产物，生成器本身也可以是生成出来的，所以一个文件能沿着多级一路追到手写的源头。
+3. 强制检查。`PreToolUse` hook 拦下 Claude 对生成路径的 Edit 和 Write，报错信息里直接列出应该去改哪些源文件。hook 看不到 `sed -i`，也看不到人在自己编辑器里的修改，所以另有 `bin/check-manifest.rkt` 重新算一遍哈希，报出被手改、已过期、缺失和未登记的文件。
+
+hook 只在有 `gen/manifest.rktd` 的项目里起作用，其他项目直接放行，所以可以全局注册。在 macOS、Racket 9.3 CS、模块预编译的条件下，单次调用约 68 ms（10 次取中位数）。
+
+## 安装
+
+```sh
+git clone git@github.com:CutieDeng/how-to-generate-programs.git
+ln -s "$PWD/how-to-generate-programs" ~/.claude/skills/how-to-generate-programs
+cd how-to-generate-programs && raco make lib/*.rkt hooks/*.rkt bin/*.rkt tests/*.rkt
+```
+
+要启用 hook，把下面这段加进 `~/.claude/settings.json`：
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+  "hooks": [{"type": "command",
+             "command": "racket ~/.claude/skills/how-to-generate-programs/hooks/guard-generated.rkt"}]}]}}
+```
+
+## 工具用法
+
+生成器写完文件后登记产物，路径都相对项目根目录：
+
+```racket
+(require "path/to/how-to-generate-programs/lib/manifest.rkt")
+
+(record-artifact! root
+                  #:path "gen/l1/api.rktd"
+                  #:stage 'l1-api
+                  #:generator "tools/gen-api.rkt"
+                  #:generator-version "1.0"
+                  #:inputs '("data/api-schema.rktd"))
+```
+
+检查一个项目。输出 `manifest-check` datum，只要有一项不是 `ok` 就以 1 退出：
+
+```sh
+racket bin/check-manifest.rkt /path/to/project
+```
+
+跑 skill 自己的测试，结果写到 `reports/test-report.rktd`，同目录下还有一份由它生成的 Markdown。目前 25 个用例，全部通过。
+
+```sh
+racket tests/run.rkt
+```
+
+## 还没做的
+
+- 还没有 pytest、gtest、`go test` 这类框架的适配器。它们应该输出什么格式已经定了，代码一行没写。
+- `record-artifact!` 每次调用都会把整个 manifest 读一遍再重写。manifest 很大时性能如何，没测过。
+- 只在 macOS 上的 Racket 9.3 CS 测过。
+- 还没有加许可证。
