@@ -22,7 +22,7 @@
 ;;   data/g2-spec.rktd, tools/meta.rkt    -> gen/meta/g2.rkt
 ;;   gen/l1/api.rktd, data/s.rktd, gen/meta/g2.rkt -> gen/l2/client.rkt
 (define (make-project)
-  (define root (make-temporary-directory "fcs-test-~a"))
+  (define root (make-temporary-directory "htgp-test-~a"))
   (for ([rel '("data/s.rktd" "data/g2-spec.rktd" "tools/g1.rkt" "tools/meta.rkt")])
     (put! root rel (format ";; ~a\n" rel)))
   (put! root "gen/l1/api.rktd" "(api)\n")
@@ -162,7 +162,7 @@
                                                'tool_input (hasheq 'file_path "gen/l1/api.rktd"))))))))
    (check-case "hook/no-manifest-allows" 'pipeline 0
                (λ ()
-                 (define r (make-temporary-directory "fcs-test-~a"))
+                 (define r (make-temporary-directory "htgp-test-~a"))
                  (dynamic-wind void
                                (λ () (car (hook-run (edit-input r "gen/x.rktd"))))
                                (λ () (delete-directory/files r)))))
@@ -177,7 +177,7 @@
                         (list (car res) (car d) (assq 'modified (cdr (assq 'summary (cdr d)))))))))))
 
 (module+ main
-  (define rep (report-datum "fast-code-style" (append unit-cases component-cases pipeline-cases)))
+  (define rep (report-datum "how-to-generate-programs" (append unit-cases component-cases pipeline-cases)))
   (write-report! rep report-dir "test-report")
   (display (report->markdown rep))
   (newline)

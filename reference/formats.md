@@ -66,7 +66,7 @@
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
   "hooks": [{"type": "command",
-             "command": "racket ~/.claude/skills/fast-code-style/hooks/guard-generated.rkt"}]}]}}
+             "command": "racket ~/.claude/skills/how-to-generate-programs/hooks/guard-generated.rkt"}]}]}}
 ```
 
 只在目标文件所在项目存在 `gen/manifest.rktd` 时生效，可全局注册。

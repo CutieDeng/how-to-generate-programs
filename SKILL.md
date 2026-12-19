@@ -1,5 +1,5 @@
 ---
-name: fast-code-style
+name: how-to-generate-programs
 description: 项目编码风格规范：工具链可改、元编程与数据驱动代码生成、结构化分级测试报告、三层架构（纯计算/组件/编排）。在新建模块、设计架构、编写代码生成器或测试、评审代码时使用。
 ---
 
