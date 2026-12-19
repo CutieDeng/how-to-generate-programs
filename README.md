@@ -74,7 +74,10 @@ racket tests/run.rkt
 - No adapters for pytest, gtest, `go test` and the like. The report format they should produce is specified, but nothing is implemented.
 - `record-artifact!` reads and rewrites the whole manifest on every call. Performance on large manifests has not been measured.
 - Only tested with Racket 9.3 CS on macOS.
-- No license yet.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ---
 
@@ -152,4 +155,7 @@ racket tests/run.rkt
 - 还没有 pytest、gtest、`go test` 这类框架的适配器。它们应该输出什么格式已经定了，代码一行没写。
 - `record-artifact!` 每次调用都会把整个 manifest 读一遍再重写。manifest 很大时性能如何，没测过。
 - 只在 macOS 上的 Racket 9.3 CS 测过。
-- 还没有加许可证。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
