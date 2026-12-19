@@ -11,7 +11,8 @@
          manifest-index index-ref index-count index-entries
          trace
          find-root rel-path
-         file-sha256 read-manifest record-artifact! compact-manifest!)
+         file-sha256 make-hash-cache hash-cache-count file-sha256/cache
+         read-manifest record-artifact! compact-manifest!)
 
 (define manifest-rel "gen/manifest.rktd")
 
@@ -88,6 +89,16 @@
 
 (define (file-sha256 f)
   (string-append "sha256:" (bytes->hex-string (call-with-input-file f sha256-bytes))))
+
+;; 文件哈希缓存：键为路径字符串。调用方保证缓存存活期间文件内容不变。
+(define (make-hash-cache) (make-swisstable))
+(define (hash-cache-count cache) (swisstable-count cache))
+(define (file-sha256/cache cache f)
+  (define k (if (path? f) (path->string f) f))
+  (or (swisstable-ref cache k #f)
+      (let ([h (file-sha256 f)])
+        (swisstable-set! cache k h)
+        h)))
 
 (define (read-manifest root)
   (define f (build-path root manifest-rel))

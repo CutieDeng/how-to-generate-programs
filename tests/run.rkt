@@ -47,13 +47,17 @@
   (for/list ([i (cdr (assq 'items (cdr rep)))])
     (list (cadr (assq 'path i)) (cadr (assq 'status i)))))
 
-;; 子进程：返回 (exit-code stdout stderr)，不经 shell
+;; 子进程：返回 (exit-code stdout stderr)，不经 shell。
+;; stdout 与 stderr 并发读取：顺序读取时，子进程 stderr 超过管道缓冲会阻塞，stdout 永不关闭，形成死锁。
 (define (run-proc stdin-str . args)
   (define-values (p out in err) (apply subprocess #f #f #f racket-exe args))
+  (define err-box (box #f))
+  (define err-reader (thread (λ () (set-box! err-box (port->string err)))))
   (write-string stdin-str in)
   (close-output-port in)
   (define o (port->string out))
-  (define e (port->string err))
+  (thread-wait err-reader)
+  (define e (unbox err-box))
   (subprocess-wait p)
   (close-input-port out)
   (close-input-port err)
@@ -154,7 +158,20 @@
                         (define-values (a b) (compact-manifest! r))
                         (list n-before ver sup-before a b (superseded)
                               (map entry-path (read-manifest r))
-                              (equal? (statuses (check-root r)) all-ok))))))))
+                              (equal? (statuses (check-root r)) all-ok))))))
+   ;; 夹具共 10 次哈希请求（l1: 3, meta: 3, l2: 4），涉及 7 个不同文件
+   (check-case "check/hash-cache-dedup" 'component '(#t 7)
+               (λ () (with-project
+                      (λ (r)
+                        (define cache (make-hash-cache))
+                        (list (equal? (statuses (check-root r #:hash-cache cache)) all-ok)
+                              (hash-cache-count cache))))))
+   ;; 子进程 stderr 200 KB（超过管道缓冲）时 run-proc 不死锁
+   (check-case "run-proc/large-stderr" 'component '(0 0 200000)
+               (λ ()
+                 (define res (run-proc "" "-l" "racket/base" "-e"
+                                       "(void (write-bytes (make-bytes 200000 65) (current-error-port)))"))
+                 (list (car res) (string-length (cadr res)) (string-length (caddr res)))))))
 
 (define (edit-input root rel #:tool [tool "Edit"])
   (hasheq 'hook_event_name "PreToolUse" 'tool_name tool 'cwd (path->string root)
@@ -197,7 +214,30 @@
                         (put! r "gen/l1/api.rktd" "hand edit\n")
                         (define res (run-proc "" (path->string checker) (path->string r)))
                         (define d (read (open-input-string (cadr res))))
-                        (list (car res) (car d) (assq 'modified (cdr (assq 'summary (cdr d)))))))))))
+                        (list (car res) (car d) (assq 'modified (cdr (assq 'summary (cdr d)))))))))
+   ;; 2000 级链：输出被截断，总数保留，stderr 不超过 4 KB
+   (check-case "hook/long-chain-capped" 'pipeline '(2 1 ("data/root") 2000 10 #t)
+               (λ ()
+                 (define r (make-temporary-directory "htgp-test-~a"))
+                 (dynamic-wind
+                  void
+                  (λ ()
+                    (put! r "gen/manifest.rktd"
+                          (apply string-append
+                                 (for/list ([i 2000])
+                                   (format "~s\n"
+                                           `((path ,(format "gen/c~a" i)) (stage s)
+                                             (inputs (,(if (zero? i) "data/root" (format "gen/c~a" (sub1 i))) "h"))
+                                             (output-hash "h"))))))
+                    (define res (run-proc (jsexpr->string (edit-input r "gen/c1999")) (path->string hook)))
+                    (define d (read (open-input-string (caddr res))))
+                    (list (car res)
+                          (car (blocked-field d 'roots-total))
+                          (blocked-field d 'roots)
+                          (car (blocked-field d 'via-total))
+                          (length (blocked-field d 'via))
+                          (< (bytes-length (string->bytes/utf-8 (caddr res))) 4096)))
+                  (λ () (delete-directory/files r)))))))
 
 (module+ main
   (define rep (report-datum "how-to-generate-programs" (append unit-cases component-cases pipeline-cases)))

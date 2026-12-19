@@ -38,9 +38,9 @@ Numbers from the switch to these structures (best of 3 runs, [bench/scalebench.r
 | `trace`, 20,000-node chain | 9.3 ms | 5.0 ms |
 | test report, 50,000 cases | 3.6 ms | 1.3 ms |
 | `trace`, 60×60 layered DAG | 13.9 ms | 14.7 ms |
-| `check-manifest`, 800 files | 66 ms | 64 ms |
+| `check-manifest`, 800 files | 66 ms | 43 ms |
 
-The last two rows are within run-to-run noise; a second run gave 13.3 ms and 63 ms. Most of the `record-artifact!` gain comes from appending instead of rewriting the file, not from the data structure. `trace` keeps a plain list as its work stack: a `mutable-sek` was 3.4 times slower for pure push and pop.
+The DAG row is within run-to-run noise (a second run gave 13.3 ms). `check-manifest` got faster because each file is now hashed once per check: the benchmark asks for 2,400 hashes over 802 distinct files. Most of the `record-artifact!` gain comes from appending instead of rewriting the file, not from the data structure. `trace` keeps a plain list as its work stack: a `mutable-sek` was 3.4 times slower for pure push and pop.
 
 ## Install
 
@@ -82,7 +82,7 @@ Check a project. It prints a `manifest-check` datum and exits with 1 if any entr
 racket bin/check-manifest.rkt /path/to/project
 ```
 
-Run the skill's own tests. This writes `reports/test-report.rktd` and a Markdown version generated from it. There are 27 cases right now and all of them pass.
+Run the skill's own tests. This writes `reports/test-report.rktd` and a Markdown version generated from it. There are 30 cases right now and all of them pass.
 
 ```sh
 racket tests/run.rkt
@@ -137,9 +137,9 @@ hook 只在有 `gen/manifest.rktd` 的项目里起作用，其他项目直接放
 | `trace`，2 万节点的链 | 9.3 ms | 5.0 ms |
 | 测试报告，5 万个用例 | 3.6 ms | 1.3 ms |
 | `trace`，60×60 分层 DAG | 13.9 ms | 14.7 ms |
-| `check-manifest`，800 个文件 | 66 ms | 64 ms |
+| `check-manifest`，800 个文件 | 66 ms | 43 ms |
 
-最后两行的差异在两次运行之间的波动范围内，第二次运行分别是 13.3 ms 和 63 ms。`record-artifact!` 的提升主要来自把整文件重写改成追加，和数据结构关系不大。`trace` 的工作栈仍然用普通 list：只做 push 和 pop 时，`mutable-sek` 慢 3.4 倍。
+DAG 那一行的差异在两次运行之间的波动范围内（第二次运行是 13.3 ms）。`check-manifest` 变快是因为一次检查里每个文件只算一次哈希：基准里 2400 次哈希请求只涉及 802 个不同文件。`record-artifact!` 的提升主要来自把整文件重写改成追加，和数据结构关系不大。`trace` 的工作栈仍然用普通 list：只做 push 和 pop 时，`mutable-sek` 慢 3.4 倍。
 
 ## 安装
 
@@ -181,7 +181,7 @@ cd how-to-generate-programs && raco make lib/*.rkt hooks/*.rkt bin/*.rkt tests/*
 racket bin/check-manifest.rkt /path/to/project
 ```
 
-跑 skill 自己的测试，结果写到 `reports/test-report.rktd`，同目录下还有一份由它生成的 Markdown。目前 27 个用例，全部通过。
+跑 skill 自己的测试，结果写到 `reports/test-report.rktd`，同目录下还有一份由它生成的 Markdown。目前 30 个用例，全部通过。
 
 ```sh
 racket tests/run.rkt

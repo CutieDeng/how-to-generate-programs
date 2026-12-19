@@ -3,7 +3,13 @@
 ;; 仅在目标文件所在项目存在 gen/manifest.rktd 时生效；否则放行。
 ;; 拒绝：exit 2，stderr 输出 blocked-edit datum（含追溯到的手写源头）。
 ;; 脚本自身异常：exit 1（非阻塞错误，放行）。
-(require json racket/pretty "../lib/manifest.rkt")
+;; 输出上限：stderr 会进入 Claude 上下文，列表只给前若干项，另给总数。
+(require json racket/pretty racket/list "../lib/manifest.rkt")
+
+(define max-roots 20)
+(define max-via 10)
+
+(define (at-most n xs) (if (> (length xs) n) (take xs n) xs))
 
 (define (decide input)
   (define ti (hash-ref input 'tool_input (hash)))
@@ -20,13 +26,17 @@
      (define index (manifest-index (read-manifest root)))
      (define e (index-ref index rel))
      (define-values (roots via) (if e (trace index rel) (values '() '())))
+     (define unreg (filter generated-path? roots))
      `(blocked-edit
        (path ,rel)
        (reason ,(if e 'generated-artifact 'unregistered-generated-path))
        (stage ,(and e (car (entry-ref e 'stage))))
-       (roots ,@roots)
-       (unregistered-in-chain ,@(filter generated-path? roots))
-       (via ,@via)
+       (roots-total ,(length roots))
+       (roots ,@(at-most max-roots roots))
+       (unregistered-in-chain-total ,(length unreg))
+       (unregistered-in-chain ,@(at-most max-roots unreg))
+       (via-total ,(length via))
+       (via ,@(at-most max-via via))
        (hint ,(if e
                   "修改 roots 中的手写数据或生成器，然后重跑流水线"
                   "生成路径（gen/** 或 *.gen.*）只能由生成器写入并经 record-artifact! 登记")))]))

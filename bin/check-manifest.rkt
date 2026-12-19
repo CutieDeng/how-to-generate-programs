@@ -7,8 +7,10 @@
 (require racket/list racket/file racket/pretty racket/string "../lib/manifest.rkt")
 (provide check-root)
 
-(define (check-entry root e)
+;; cache：路径 -> 哈希，一次检查内同一文件只算一次（检查期间假定文件不变）
+(define (check-entry root e cache)
   (define (abs rel) (build-path root rel))
+  (define (file-sha256 f) (file-sha256/cache cache f))
   (define p (entry-path e))
   (define g (entry-ref e 'generator))
   (define deps                          ; ((rel recorded-hash) ...)
@@ -34,13 +36,14 @@
         (rel-path root f))
       '()))
 
-(define (check-root root)
+;; hash-cache 可由调用方传入，以便跨多次检查复用或观测命中情况
+(define (check-root root #:hash-cache [cache (make-hash-cache)])
   (define entries (read-manifest root))
   (define index (manifest-index entries))
   (define items
     (append
      (for/list ([e (in-list (index-entries index))])
-       (check-entry root e))
+       (check-entry root e cache))
      (for/list ([f (in-list (sort (gen-files root) string<?))]
                 #:unless (equal? f manifest-rel)
                 #:unless (index-ref index f))

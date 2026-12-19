@@ -51,6 +51,8 @@
  (items ((path "gen/…") (status ok|modified|stale|missing|unregistered) (detail <rel-path> …)) …))
 ```
 
+一次检查内同一文件只算一次哈希（`check-root` 的 `#:hash-cache`，默认每次新建）。检查期间假定文件不变。
+
 ## blocked-edit（`hooks/guard-generated.rkt` 写到 stderr，exit 2）
 
 ```racket
@@ -58,11 +60,16 @@
  (path "gen/l2/client.rkt")
  (reason generated-artifact|unregistered-generated-path)
  (stage l2-client)
- (roots "data/s.rktd" "tools/g1.rkt" …)     ; 应修改的手写源头
- (unregistered-in-chain …)                  ; 链上属于生成路径却未登记的文件
- (via "gen/l2/client.rkt" "gen/l1/api.rktd" …)
+ (roots-total N)
+ (roots "data/s.rktd" "tools/g1.rkt" …)     ; 应修改的手写源头，最多 20 项
+ (unregistered-in-chain-total N)
+ (unregistered-in-chain …)                  ; 链上属于生成路径却未登记的文件，最多 20 项
+ (via-total N)
+ (via "gen/l2/client.rkt" "gen/l1/api.rktd" …)   ; 途经的生成产物，最多 10 项
  (hint "…"))
 ```
+
+stderr 会进入 Claude 上下文，所以列表截断、总数保留：2000 级链的输出不到 4 KB。
 
 ## hook 注册（`settings.json`）
 
