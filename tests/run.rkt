@@ -1,0 +1,184 @@
+#lang racket/base
+;; 测试驱动：racket tests/run.rkt
+;; 输出 reports/test-report.rktd 与 reports/test-report.md；有 fail/error 时 exit 1。
+(require racket/list racket/file racket/port racket/runtime-path compiler/find-exe json
+         "../lib/manifest.rkt" "../lib/report.rkt" "../bin/check-manifest.rkt")
+
+(define-runtime-path here ".")
+(define hook (simplify-path (build-path here 'up "hooks" "guard-generated.rkt")))
+(define checker (simplify-path (build-path here 'up "bin" "check-manifest.rkt")))
+(define report-dir (simplify-path (build-path here 'up "reports")))
+(define racket-exe (find-exe))
+
+;; ---------- 夹具 ----------
+
+(define (put! root rel s)
+  (define f (build-path root rel))
+  (make-parent-directory* f)
+  (call-with-output-file f #:exists 'truncate (λ (o) (write-string s o))))
+
+;; 两级流水线，L2 的生成器本身也是生成产物：
+;;   data/s.rktd, tools/g1.rkt            -> gen/l1/api.rktd
+;;   data/g2-spec.rktd, tools/meta.rkt    -> gen/meta/g2.rkt
+;;   gen/l1/api.rktd, data/s.rktd, gen/meta/g2.rkt -> gen/l2/client.rkt
+(define (make-project)
+  (define root (make-temporary-directory "fcs-test-~a"))
+  (for ([rel '("data/s.rktd" "data/g2-spec.rktd" "tools/g1.rkt" "tools/meta.rkt")])
+    (put! root rel (format ";; ~a\n" rel)))
+  (put! root "gen/l1/api.rktd" "(api)\n")
+  (record-artifact! root #:path "gen/l1/api.rktd" #:stage 'l1-api
+                    #:generator "tools/g1.rkt" #:generator-version "1.0"
+                    #:inputs '("data/s.rktd"))
+  (put! root "gen/meta/g2.rkt" ";; generated generator\n")
+  (record-artifact! root #:path "gen/meta/g2.rkt" #:stage 'meta
+                    #:generator "tools/meta.rkt" #:generator-version "1.0"
+                    #:inputs '("data/g2-spec.rktd"))
+  (put! root "gen/l2/client.rkt" ";; client\n")
+  (record-artifact! root #:path "gen/l2/client.rkt" #:stage 'l2-client
+                    #:generator "gen/meta/g2.rkt" #:generator-version "1.0"
+                    #:inputs '("gen/l1/api.rktd" "data/s.rktd"))
+  root)
+
+(define (with-project f)
+  (define root (make-project))
+  (dynamic-wind void (λ () (f root)) (λ () (delete-directory/files root))))
+
+(define (statuses rep)
+  (for/list ([i (cdr (assq 'items (cdr rep)))])
+    (list (cadr (assq 'path i)) (cadr (assq 'status i)))))
+
+;; 子进程：返回 (exit-code stdout stderr)，不经 shell
+(define (run-proc stdin-str . args)
+  (define-values (p out in err) (apply subprocess #f #f #f racket-exe args))
+  (write-string stdin-str in)
+  (close-output-port in)
+  (define o (port->string out))
+  (define e (port->string err))
+  (subprocess-wait p)
+  (close-input-port out)
+  (close-input-port err)
+  (list (subprocess-status p) o e))
+
+(define (hook-run input)
+  (define r (run-proc (if (string? input) input (jsexpr->string input)) (path->string hook)))
+  (define e (caddr r))
+  (list (car r)
+        (if (= (car r) 2) (read (open-input-string e)) e)))
+
+(define (blocked-field d k) (cdr (assq k (cdr d))))
+
+;; ---------- 用例 ----------
+
+(define unit-cases
+  (append
+   (for/list ([c '(("gen/l1/a.rktd" #t) ("src/a.gen.rkt" #t) ("a.gen.c" #t)
+                   ("src/a.rkt" #f) ("general/x.rkt" #f) ("src/gen.rkt" #f)
+                   ("src/gen/a.rkt" #f) ("a.gen" #f))])
+     (check-case (format "generated-path?/~a" (car c)) 'unit (cadr c)
+                 (λ () (generated-path? (car c)))))
+   (list
+    (check-case "trace/multi-level-roots" 'unit
+                '(("data/g2-spec.rktd" "data/s.rktd" "tools/g1.rkt" "tools/meta.rkt")
+                  ("gen/l1/api.rktd" "gen/l2/client.rkt" "gen/meta/g2.rkt"))
+                (λ ()
+                  (define idx
+                    (manifest-index
+                     '(((path "gen/l1/api.rktd") (generator "tools/g1.rkt" "1") (inputs ("data/s.rktd" "h")))
+                       ((path "gen/meta/g2.rkt") (generator "tools/meta.rkt" "1") (inputs ("data/g2-spec.rktd" "h")))
+                       ((path "gen/l2/client.rkt") (generator "gen/meta/g2.rkt" "1")
+                                                   (inputs ("gen/l1/api.rktd" "h") ("data/s.rktd" "h"))))))
+                  (define-values (roots via) (trace idx "gen/l2/client.rkt"))
+                  (list (sort roots string<?) (sort via string<?))))
+    (check-case "trace/cycle-terminates" 'unit '(() ("a" "b"))
+                (λ ()
+                  (define idx (manifest-index '(((path "a") (inputs ("b" "h")))
+                                                ((path "b") (inputs ("a" "h"))))))
+                  (define-values (roots via) (trace idx "a"))
+                  (list roots (sort via string<?))))
+    (check-case "manifest-index/later-wins" 'unit '(2)
+                (λ () (entry-ref (hash-ref (manifest-index '(((path "x") (v 1)) ((path "x") (v 2)))) "x") 'v))))))
+
+(define all-ok
+  '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" ok) ("gen/meta/g2.rkt" ok)))
+
+(define component-cases
+  (list
+   (check-case "check/clean" 'component all-ok
+               (λ () (with-project (λ (r) (statuses (check-root r))))))
+   (check-case "check/modified-output" 'component
+               '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" modified) ("gen/meta/g2.rkt" ok))
+               (λ () (with-project (λ (r) (put! r "gen/l2/client.rkt" "hand edit\n")
+                                     (statuses (check-root r))))))
+   (check-case "check/stale-input" 'component
+               '(("gen/l1/api.rktd" stale) ("gen/l2/client.rkt" stale) ("gen/meta/g2.rkt" ok))
+               (λ () (with-project (λ (r) (put! r "data/s.rktd" "changed\n")
+                                     (statuses (check-root r))))))
+   (check-case "check/stale-generator" 'component
+               '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" ok) ("gen/meta/g2.rkt" stale))
+               (λ () (with-project (λ (r) (put! r "tools/meta.rkt" "changed\n")
+                                     (statuses (check-root r))))))
+   (check-case "check/unregistered" 'component
+               (append all-ok '(("gen/l1/extra.rktd" unregistered)))
+               (λ () (with-project (λ (r) (put! r "gen/l1/extra.rktd" "x\n")
+                                     (statuses (check-root r))))))
+   (check-case "check/missing-input" 'component
+               '(("gen/l1/api.rktd" missing) ("gen/l2/client.rkt" missing) ("gen/meta/g2.rkt" ok))
+               (λ () (with-project (λ (r) (delete-file (build-path r "data/s.rktd"))
+                                     (statuses (check-root r))))))
+   (check-case "record/replace-same-path" 'component 3
+               (λ () (with-project
+                      (λ (r)
+                        (record-artifact! r #:path "gen/l1/api.rktd" #:stage 'l1-api
+                                          #:generator "tools/g1.rkt" #:generator-version "1.1"
+                                          #:inputs '("data/s.rktd"))
+                        (length (read-manifest r))))))))
+
+(define (edit-input root rel #:tool [tool "Edit"])
+  (hasheq 'hook_event_name "PreToolUse" 'tool_name tool 'cwd (path->string root)
+          'tool_input (hasheq 'file_path (path->string (build-path root rel)))))
+
+(define pipeline-cases
+  (list
+   (check-case "hook/block-generated" 'pipeline
+               '(2 generated-artifact l2-client
+                   ("data/g2-spec.rktd" "data/s.rktd" "tools/g1.rkt" "tools/meta.rkt"))
+               (λ () (with-project
+                      (λ (r)
+                        (define res (hook-run (edit-input r "gen/l2/client.rkt")))
+                        (define d (cadr res))
+                        (list (car res) (car (blocked-field d 'reason)) (car (blocked-field d 'stage))
+                              (sort (blocked-field d 'roots) string<?))))))
+   (check-case "hook/allow-source" 'pipeline 0
+               (λ () (with-project (λ (r) (car (hook-run (edit-input r "data/s.rktd")))))))
+   (check-case "hook/block-new-unregistered" 'pipeline '(2 unregistered-generated-path)
+               (λ () (with-project
+                      (λ (r)
+                        (define res (hook-run (edit-input r "src/new.gen.rkt" #:tool "Write")))
+                        (list (car res) (car (blocked-field (cadr res) 'reason)))))))
+   (check-case "hook/relative-path-with-cwd" 'pipeline 2
+               (λ () (with-project
+                      (λ (r)
+                        (car (hook-run (hasheq 'tool_name "Edit" 'cwd (path->string r)
+                                               'tool_input (hasheq 'file_path "gen/l1/api.rktd"))))))))
+   (check-case "hook/no-manifest-allows" 'pipeline 0
+               (λ ()
+                 (define r (make-temporary-directory "fcs-test-~a"))
+                 (dynamic-wind void
+                               (λ () (car (hook-run (edit-input r "gen/x.rktd"))))
+                               (λ () (delete-directory/files r)))))
+   (check-case "hook/bad-json-nonblocking" 'pipeline 1
+               (λ () (car (hook-run "{not json"))))
+   (check-case "checker-cli/exit-and-datum" 'pipeline '(1 manifest-check (modified 1))
+               (λ () (with-project
+                      (λ (r)
+                        (put! r "gen/l1/api.rktd" "hand edit\n")
+                        (define res (run-proc "" (path->string checker) (path->string r)))
+                        (define d (read (open-input-string (cadr res))))
+                        (list (car res) (car d) (assq 'modified (cdr (assq 'summary (cdr d)))))))))))
+
+(module+ main
+  (define rep (report-datum "fast-code-style" (append unit-cases component-cases pipeline-cases)))
+  (write-report! rep report-dir "test-report")
+  (display (report->markdown rep))
+  (newline)
+  (exit (if (report-failed? rep) 1 0)))

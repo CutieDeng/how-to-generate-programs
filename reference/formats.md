@@ -1,0 +1,72 @@
+# 数据格式参考
+
+所有机器可读产物都是 racket datum（`.rktd`），可用 `read` 读回。字符串只用 `\\ \" \n \t \uXXXX` 转义。
+
+## manifest 条目（`gen/manifest.rktd`，每行一条，同 path 后者覆盖）
+
+```racket
+((path "gen/l2/client.rkt")
+ (stage l2-client)
+ (generator "gen/meta/g2.rkt" "1.0" "sha256:…")   ; 路径 版本 文件哈希
+ (inputs ("gen/l1/api.rktd" "sha256:…") ("data/s.rktd" "sha256:…"))
+ (output-hash "sha256:…"))
+```
+
+生成器用 `lib/manifest.rkt` 的 `record-artifact!` 写入，不要手写。
+`generator` 和 `inputs` 可以是生成产物，构成多级链；不在 manifest 中的依赖即手写源头。
+
+## test-report（`lib/report.rkt`）
+
+```racket
+(test-report
+ (suite "name")
+ (summary (pass N) (fail N) (error N) (skip N))
+ (levels (unit (pass N) …) (component …) (pipeline …) (project …))
+ (cases
+  ((id "a/b") (level unit) (status pass|fail|error|skip) (ms 0.12)
+   (expected <datum>) (actual <datum>) (diag #f|"text"))
+  …))
+```
+
+层级固定为 `unit` / `component` / `pipeline` / `project`，对应纯计算层 / 组件层 / 编排层 / 全项目。
+
+### 其他语言
+
+由各语言的测试框架输出同一 `test-report` datum，供元 agent 框架统一读取。优先级：
+
+1. 框架原生 reporter 直接写 `.rktd`（pytest 插件 `pytest_runtest_logreport`、自定义 gtest listener 等）。
+2. 框架的结构化输出（`go test -json`、`--gtest_output=json`、JUnit XML、cargo `--format json`）→ Racket 适配器转换为 `.rktd`。
+3. 禁止解析测试框架的文本日志。
+
+适配器和外部测试进程都由 Racket 驱动器通过 `subprocess` 调用，不经 shell。
+
+## manifest-check（`bin/check-manifest.rkt`）
+
+```racket
+(manifest-check
+ (summary (ok N) (modified N) (stale N) (missing N) (unregistered N))
+ (items ((path "gen/…") (status ok|modified|stale|missing|unregistered) (detail <rel-path> …)) …))
+```
+
+## blocked-edit（`hooks/guard-generated.rkt` 写到 stderr，exit 2）
+
+```racket
+(blocked-edit
+ (path "gen/l2/client.rkt")
+ (reason generated-artifact|unregistered-generated-path)
+ (stage l2-client)
+ (roots "data/s.rktd" "tools/g1.rkt" …)     ; 应修改的手写源头
+ (unregistered-in-chain …)                  ; 链上属于生成路径却未登记的文件
+ (via "gen/l2/client.rkt" "gen/l1/api.rktd" …)
+ (hint "…"))
+```
+
+## hook 注册（`settings.json`）
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+  "hooks": [{"type": "command",
+             "command": "racket ~/.claude/skills/fast-code-style/hooks/guard-generated.rkt"}]}]}}
+```
+
+只在目标文件所在项目存在 `gen/manifest.rktd` 时生效，可全局注册。
