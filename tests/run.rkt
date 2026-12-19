@@ -2,7 +2,7 @@
 ;; 测试驱动：racket tests/run.rkt
 ;; 输出 reports/test-report.rktd 与 reports/test-report.md；有 fail/error 时 exit 1。
 (require racket/list racket/file racket/port racket/runtime-path compiler/find-exe json
-         "../lib/manifest.rkt" "../lib/report.rkt" "../bin/check-manifest.rkt"
+         "../lib/manifest.rkt" "../lib/report.rkt" "../lib/proc.rkt" "../bin/check-manifest.rkt"
          "concurrency.rkt")
 
 (define-runtime-path here ".")
@@ -10,6 +10,9 @@
 (define checker (simplify-path (build-path here 'up "bin" "check-manifest.rkt")))
 (define report-dir (simplify-path (build-path here 'up "reports")))
 (define racket-exe (find-exe))
+(define repo-dir (simplify-path (build-path here 'up)))
+;; 用例在模块实例化时执行，总耗时从这里算起
+(define t-start (current-inexact-milliseconds))
 
 ;; ---------- 夹具 ----------
 
@@ -48,27 +51,15 @@
   (for/list ([i (cdr (assq 'items (cdr rep)))])
     (list (cadr (assq 'path i)) (cadr (assq 'status i)))))
 
-;; 子进程：返回 (exit-code stdout stderr)，不经 shell。
-;; stdout 与 stderr 并发读取：顺序读取时，子进程 stderr 超过管道缓冲会阻塞，stdout 永不关闭，形成死锁。
-(define (run-proc stdin-str . args)
-  (define-values (p out in err) (apply subprocess #f #f #f racket-exe args))
-  (define err-box (box #f))
-  (define err-reader (thread (λ () (set-box! err-box (port->string err)))))
-  (write-string stdin-str in)
-  (close-output-port in)
-  (define o (port->string out))
-  (thread-wait err-reader)
-  (define e (unbox err-box))
-  (subprocess-wait p)
-  (close-input-port out)
-  (close-input-port err)
-  (list (subprocess-status p) o e))
+;; 跑一个 racket 子进程（lib/proc.rkt，quick 级超时）：返回 (status stdout stderr)
+(define (racket-run stdin-str . args)
+  (run-proc racket-exe args #:stdin stdin-str #:timeout 'quick))
 
 (define (hook-run input)
-  (define r (run-proc (if (string? input) input (jsexpr->string input)) (path->string hook)))
+  (define r (racket-run (if (string? input) input (jsexpr->string input)) (path->string hook)))
   (define e (caddr r))
   (list (car r)
-        (if (= (car r) 2) (read (open-input-string e)) e)))
+        (if (equal? (car r) 2) (read (open-input-string e)) e)))
 
 (define (blocked-field d k) (cdr (assq k (cdr d))))
 
@@ -181,11 +172,31 @@
                         (list (equal? (statuses (check-root r #:hash-cache cache)) all-ok)
                               (hash-cache-count cache))))))
    ;; 子进程 stderr 200 KB（超过管道缓冲）时 run-proc 不死锁
-   (check-case "run-proc/large-stderr" 'component '(0 0 200000)
+   (check-case "proc/large-stderr" 'component '(0 0 200000)
                (λ ()
-                 (define res (run-proc "" "-l" "racket/base" "-e"
+                 (define res (racket-run "" "-l" "racket/base" "-e"
                                        "(void (write-bytes (make-bytes 200000 65) (current-error-port)))"))
-                 (list (car res) (string-length (cadr res)) (string-length (caddr res)))))))
+                 (list (car res) (string-length (cadr res)) (string-length (caddr res)))))
+   ;; 子进程不读 stdin、写入 300 KB 时不卡在写入上
+   (check-case "proc/unread-large-stdin" 'component 0
+               (λ () (car (run-proc racket-exe '("-l" "racket/base" "-e" "(void)")
+                                    #:stdin (make-string 300000 #\x) #:timeout 'quick))))
+   ;; 超时：子进程 sleep 30 秒，1 秒超时 -> 'timeout，且 5 秒内返回
+   (check-case "proc/timeout-kills" 'component '(timeout #t)
+               (λ ()
+                 (define t0 (current-inexact-milliseconds))
+                 (define r (run-proc racket-exe '("-l" "racket/base" "-e" "(sleep 30)") #:timeout 1))
+                 (list (car r) (< (- (current-inexact-milliseconds) t0) 5000))))
+   (check-case "proc/timeout-tiers" 'component '(5 30 120 1800 2.5 raised)
+               (λ () (append (map timeout-seconds '(probe quick standard long 2.5))
+                             (list (with-handlers ([exn:fail:contract? (λ (_) 'raised)])
+                                     (timeout-seconds 'forever))))))
+   ;; check-case 自身超时：用例 sleep 5 秒，0.5 秒超时 -> error，诊断含「超时」
+   (check-case "check-case/timeout" 'component '(error #t)
+               (λ ()
+                 (define c (check-case "inner" 'unit 1 (λ () (sleep 5) 1) #:timeout 0.5))
+                 (list (cadr (assq 'status c))
+                       (regexp-match? #rx"超时" (cadr (assq 'diag c))))))))
 
 (define (edit-input root rel #:tool [tool "Edit"])
   (hasheq 'hook_event_name "PreToolUse" 'tool_name tool 'cwd (path->string root)
@@ -226,7 +237,7 @@
                (λ () (with-project
                       (λ (r)
                         (put! r "gen/l1/api.rktd" "hand edit\n")
-                        (define res (run-proc "" (path->string checker) (path->string r)))
+                        (define res (racket-run "" (path->string checker) (path->string r)))
                         (define d (read (open-input-string (cadr res))))
                         (list (car res) (car d) (assq 'modified (cdr (assq 'summary (cdr d)))))))))
    ;; 2000 级链：输出被截断，总数保留，stderr 不超过 4 KB
@@ -243,7 +254,7 @@
                                            `((path ,(format "gen/c~a" i)) (stage s)
                                              (inputs (,(if (zero? i) "data/root" (format "gen/c~a" (sub1 i))) "h"))
                                              (output-hash "h"))))))
-                    (define res (run-proc (jsexpr->string (edit-input r "gen/c1999")) (path->string hook)))
+                    (define res (racket-run (jsexpr->string (edit-input r "gen/c1999")) (path->string hook)))
                     (define d (read (open-input-string (caddr res))))
                     (list (car res)
                           (car (blocked-field d 'roots-total))
@@ -265,11 +276,13 @@
                (λ ()
                  (define d (cdr (run-concurrency)))
                  (define (f k) (cadr (assq k d)))
-                 (list (andmap zero? (cdr (assq 'exit-codes d)))
+                 (list (andmap (λ (c) (equal? c 0)) (cdr (assq 'exit-codes d)))
                        (f 'unique) (f 'ok) (f 'unregistered))))))
 
 (module+ main
-  (define rep (report-datum "how-to-generate-programs" (append unit-cases component-cases pipeline-cases)))
+  (define cases (append unit-cases component-cases pipeline-cases))
+  (define meta (collect-meta repo-dir #:total-ms (round (- (current-inexact-milliseconds) t-start))))
+  (define rep (report-datum "how-to-generate-programs" cases #:meta meta))
   (write-report! rep report-dir "test-report")
   (display (report->markdown rep))
   (newline)

@@ -1,23 +1,59 @@
 #lang racket/base
 ;; 结构化测试报告：用例记录 -> test-report datum -> .rktd / .md
 ;; 格式见 reference/formats.md。其他语言的测试框架通过适配器输出同一 datum。
-(require racket/list racket/string racket/pretty racket/file racket/fixnum)
-(provide check-case summarize report-datum report->markdown write-report! report-failed?)
+(require racket/list racket/string racket/pretty racket/file racket/fixnum racket/date
+         "proc.rkt")
+(provide check-case summarize report-datum report->markdown write-report! report-failed?
+         collect-meta)
 
 (define levels '(unit component pipeline project))
 (define statuses '(pass fail error skip))
 
 ;; 运行一个用例。actual-thunk 返回实际值（须为可 read 回来的 datum）。
-(define (check-case id level expected actual-thunk #:same? [same? equal?])
+;; #:timeout 取 lib/proc.rkt 的分级（默认 standard）或秒数；超时记为 error，诊断写明秒数。
+;; 超时的用例线程被 kill-thread，其 dynamic-wind 清理不会执行（临时目录可能残留）。
+(define (check-case id level expected actual-thunk
+                    #:same? [same? equal?]
+                    #:timeout [tier 'standard])
   (define t0 (current-inexact-milliseconds))
-  (define-values (status actual diag)
-    (with-handlers ([(λ (_) #t)
-                     (λ (e) (values 'error #f (if (exn? e) (exn-message e) (format "~s" e))))])
-      (define a (actual-thunk))
-      (values (if (same? expected a) 'pass 'fail) a #f)))
-  `((id ,id) (level ,level) (status ,status)
+  (define result (box #f))
+  (define th
+    (thread
+     (λ ()
+       (set-box! result
+                 (with-handlers ([(λ (_) #t)
+                                  (λ (e) (list 'error #f (if (exn? e) (exn-message e) (format "~s" e))))])
+                   (define a (actual-thunk))
+                   (list (if (same? expected a) 'pass 'fail) a #f))))))
+  (define secs (timeout-seconds tier))
+  (define r
+    (cond
+      [(sync/timeout secs (thread-dead-evt th)) (unbox result)]
+      [else (kill-thread th)
+            (list 'error #f (format "超时：~a 秒" secs))]))
+  `((id ,id) (level ,level) (status ,(car r))
     (ms ,(/ (round (* 100 (- (current-inexact-milliseconds) t0))) 100.0))
-    (expected ,expected) (actual ,actual) (diag ,diag)))
+    (expected ,expected) (actual ,(cadr r)) (diag ,(caddr r))))
+
+;; 运行环境元数据。dir 为被测仓库目录；git 不可用或不在仓库中时 commit/dirty 为 #f。
+(define (collect-meta dir #:total-ms [total-ms #f])
+  (define git (find-executable-path "git"))
+  (define (git-out . args)
+    (and git
+         (let ([r (run-proc git (list* "-C" (path->string dir) args) #:timeout 'probe)])
+           (and (equal? (car r) 0) (string-trim (cadr r))))))
+  (define commit (git-out "rev-parse" "HEAD"))
+  (define porcelain (and commit (git-out "status" "--porcelain")))
+  `(meta
+    (commit ,commit)
+    (dirty ,(and porcelain (not (string=? porcelain ""))))
+    (racket ,(version))
+    (vm ,(system-type 'vm))
+    (os ,(system-type 'os*))
+    (arch ,(system-type 'arch))
+    (date ,(parameterize ([date-display-format 'iso-8601])
+             (date->string (seconds->date (current-seconds)) #t)))
+    (total-ms ,total-ms)))
 
 (define (field c k) (cadr (assq k c)))
 
@@ -46,10 +82,12 @@
                      #:unless (for/and ([i 4]) (fx= 0 (fxvector-ref grid (fx+ (fx* li 4) i)))))
             (cons l (counts (λ (i) (fxvector-ref grid (fx+ (fx* li 4) i))))))))
 
-(define (report-datum suite cases)
+;; meta：collect-meta 的结果，或 #f（不带元数据）
+(define (report-datum suite cases #:meta [meta #f])
   (define-values (total per-level) (summarize cases))
   `(test-report
     (suite ,suite)
+    ,@(if meta (list meta) '())
     (summary ,@total)
     (levels ,@per-level)
     (cases ,@cases)))
@@ -66,11 +104,17 @@
     (format "| ~a | ~a |" name
             (string-join (for/list ([s (in-list statuses)]) (format "~a" (cadr (assq s counts)))) " | ")))
   (define bad (filter (λ (c) (memq (field c 'status) '(fail error))) (sec 'cases)))
+  (define meta (assq 'meta body))
   (string-join
    (append
-    (list (format "# 测试报告：~a" (car (sec 'suite)))
-          ""
-          "| 层级 | pass | fail | error | skip |"
+    (list (format "# 测试报告：~a" (car (sec 'suite))) "")
+    (if meta
+        (list (string-join (for/list ([kv (in-list (cdr meta))])
+                             (format "~a: ~a" (car kv) (cadr kv)))
+                           " · ")
+              "")
+        '())
+    (list "| 层级 | pass | fail | error | skip |"
           "|---|---|---|---|---|")
     (for/list ([l (in-list (sec 'levels))]) (row (car l) (cdr l)))
     (list (row "**合计**" (sec 'summary)) "" "## 失败明细" "")

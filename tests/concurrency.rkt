@@ -2,8 +2,8 @@
 ;; 多进程并发写 manifest：6 个追加进程各登记 100 条（单行约 5 KB），同时 1 个进程 compact 10 次。
 ;; racket tests/concurrency.rkt [manifest.rkt 路径 [compact 次数]]   ; 默认测本仓库、compact 10 次
 ;; 判定统一用本仓库的 read-manifest / check-root。
-(require racket/file racket/port racket/list racket/runtime-path compiler/find-exe
-         "../lib/manifest.rkt" "../bin/check-manifest.rkt")
+(require racket/file racket/list racket/runtime-path compiler/find-exe
+         "../lib/manifest.rkt" "../lib/proc.rkt" "../bin/check-manifest.rkt")
 (provide run-concurrency n-writers n-per-writer)
 
 (define-runtime-path here ".")
@@ -13,20 +13,13 @@
 (define n-per-writer 100)
 (define default-compactions 10)
 
-;; 启动子进程并并发读 stdout/stderr，返回 (exit-code stderr)
+;; 在独立线程里跑 lib/proc.rkt 的 run-proc（standard 级超时），返回取结果的 thunk：(status stderr)
 (define (spawn . args)
-  (define-values (p out in err) (apply subprocess #f #f #f (find-exe) args))
-  (close-output-port in)
-  (define e (box ""))
-  (define t-out (thread (λ () (port->string out))))
-  (define t-err (thread (λ () (set-box! e (port->string err)))))
+  (define r (box #f))
+  (define t (thread (λ () (set-box! r (run-proc (find-exe) args #:timeout 'standard)))))
   (λ ()
-    (thread-wait t-out)
-    (thread-wait t-err)
-    (subprocess-wait p)
-    (close-input-port out)
-    (close-input-port err)
-    (list (subprocess-status p) (unbox e))))
+    (thread-wait t)
+    (list (car (unbox r)) (caddr (unbox r)))))
 
 (define (run-concurrency [lib repo-lib] [n-compactions default-compactions])
   (define root (make-temporary-directory "htgp-conc-~a"))
@@ -63,7 +56,7 @@
                               (take xs (min 3 (length xs))))))))
      `(concurrency
        (exit-codes ,@(map car results))
-       (stderr-head ,@(for/list ([r results] #:unless (zero? (car r)))
+       (stderr-head ,@(for/list ([r results] #:unless (equal? 0 (car r)))
                         (let ([s (cadr r)]) (substring s 0 (min 160 (string-length s))))))
        ,@verdict
        (ms ,(round ms))))

@@ -1,0 +1,31 @@
+# 代码生成与生成产物
+
+## 流水线
+- 分级：`数据定义 → 检查器（schema/类型/约束）→ 分析器（依赖/冲突/可达性）→ 生成器 → 产物检查器`。每级输入输出落盘为结构化数据，可单独运行。
+- 用声明式描述编排（阶段、依赖、缓存键），不写成命令串。
+- 生成器幂等；用 golden 产物比对测试。元代码（检查器、分析器、生成器）与业务代码同等测试和评审。
+
+## 生成产物
+- 路径约定：`gen/**` 或 `*.gen.*` 即生成产物。
+- 登记：Racket 生成器 `(require "<skill>/lib/manifest.rkt")`，写完文件后调用 `record-artifact!`；流水线最后调用一次 `compact-manifest!`。写操作持文件锁，生成器可以并行。
+- 非 Racket 生成器：在项目里写桥接器（属于项目代码，不放进本 skill），例如让生成器输出产物清单 datum，再由项目内的 Racket 脚本逐条 `record-artifact!`。
+- 多级：输入和生成器本身都可以是生成产物；沿 manifest 可追到手写源头，改源头后重跑。
+- 检查：`racket <skill>/bin/check-manifest.rkt <项目根>`，报 modified / stale / missing / unregistered，有非 ok 项时 exit 1。放在流水线最后一级。
+- 项目提交 `gen/` 时，把 `gen/manifest.rktd.lock` 加进 `.gitignore`。
+
+## hook（可选）
+项目采用 manifest 后，在该项目的 `.claude/settings.json` 注册，拦截对生成路径的 Edit/Write：
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+  "hooks": [{"type": "command",
+             "command": "racket ~/.claude/skills/how-to-generate-programs/hooks/guard-generated.rkt"}]}]}}
+```
+
+不要全局注册：每次 Edit/Write 都会起一个 Racket 进程（约 70 ms），没有 manifest 的项目也一样付出这笔开销。
+hook 看不到 `sed -i` 和编辑器里的修改，这些由检查器发现。
+
+## 并发协议
+- 写者持 `gen/manifest.rktd.lock` 的排他锁；锁放在独立文件上，因为 compact 用 rename 替换 manifest。
+- 读者不加锁：rename 是原子的；读到写了一半的末行时直接丢弃。
+- 取锁超时默认约 2 秒，`current-manifest-lock-max-delay` 可调。网络文件系统上的文件锁未验证。
