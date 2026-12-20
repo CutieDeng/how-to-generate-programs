@@ -117,7 +117,39 @@
                   (define-values (total per-level)
                     (summarize '(((level unit) (status pass)) ((level unit) (status fail))
                                  ((level project) (status skip)) ((level other) (status pass)))))
-                  (list total per-level))))))
+                  (list total per-level)))
+    (check-case "normalize-rel/forms" 'unit '("gen/a.rkt" "gen/b/c" "gen/y" "a")
+                (λ () (map normalize-rel '("./gen/a.rkt" "gen//b/./c" "gen/x/../y" "a"))))
+    (check-case "normalize-rel/rejects" 'unit '(raised raised raised raised raised)
+                (λ () (for/list ([p '("../a" "/abs" "" "." "a/..")])
+                        (with-handlers ([exn:fail:contract? (λ (_) 'raised)]) (normalize-rel p)))))
+    (check-case "readable-datum?" 'unit '(#t #t #t #f #f #f)
+                (λ () (map readable-datum?
+                           (list '(a "s" 1.5 #\x) (vector 1 2) (hash 'k 1)
+                                 car (void) (string->path "/tmp")))))
+    ;; cases 不含 ms；耗时移到 timing；去掉 meta/timing 后两次运行相同
+    (check-case "report/stable-separates-timing" 'unit
+                '(#f (("a" 1.5) ("b" 9.0)) #t (suite summary levels cases meta timing))
+                (λ ()
+                  (define (run ms1 date)
+                    (report-datum "s" `(((id "a") (level unit) (status pass) (ms ,ms1)
+                                         (expected 1) (actual 1) (diag #f))
+                                        ((id "b") (level unit) (status fail) (ms 9.0)
+                                         (expected 1) (actual 2) (diag #f)))
+                                  #:meta `(meta (date ,date))))
+                  (define r1 (run 1.5 "d1"))
+                  (define r2 (run 7.0 "d2"))
+                  (list (assq 'ms (car (cdr (assq 'cases (cdr r1)))))
+                        (cdr (assq 'timing (cdr r1)))
+                        (equal? (report-stable r1) (report-stable r2))
+                        (map car (cdr r1)))))
+    (check-case "report/markdown-lists-skip" 'unit '((skip 1) #t #t)
+                (λ ()
+                  (define rep (report-datum "s" (list (skip-case "x/y" 'unit "需要 GPU"))))
+                  (define md (report->markdown rep))
+                  (list (assq 'skip (cdr (assq 'summary (cdr rep))))
+                        (regexp-match? #rx"x/y" md)
+                        (regexp-match? #rx"需要 GPU" md)))))))
 
 (define all-ok
   '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" ok) ("gen/meta/g2.rkt" ok)))
@@ -135,9 +167,79 @@
                (λ () (with-project (λ (r) (put! r "data/s.rktd" "changed\n")
                                      (statuses (check-root r))))))
    (check-case "check/stale-generator" 'component
-               '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" ok) ("gen/meta/g2.rkt" stale))
+               '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" stale) ("gen/meta/g2.rkt" stale))
                (λ () (with-project (λ (r) (put! r "tools/meta.rkt" "changed\n")
                                      (statuses (check-root r))))))
+   ;; 传递性 stale：client 自身记录的哈希都对，因上游 g2 stale 而 stale，detail 为上游路径
+   (check-case "check/stale-transitive-detail" 'component '(stale "gen/meta/g2.rkt")
+               (λ () (with-project
+                      (λ (r)
+                        (put! r "tools/meta.rkt" "changed\n")
+                        (define it (for/first ([i (cdr (assq 'items (cdr (check-root r))))]
+                                               #:when (equal? (cadr (assq 'path i)) "gen/l2/client.rkt"))
+                                     i))
+                        (list (cadr (assq 'status it)) (cadr (assq 'detail it)))))))
+   ;; 4 级链 data/root -> c0 -> c1 -> c2 -> c3：改 root 后 c0 直接 stale，c1..c3 逐级传递
+   (check-case "check/stale-transitive-chain" 'component
+               '(("gen/c0" stale "data/root") ("gen/c1" stale "gen/c0")
+                 ("gen/c2" stale "gen/c1") ("gen/c3" stale "gen/c2"))
+               (λ ()
+                 (define r (make-temporary-directory "htgp-test-~a"))
+                 (dynamic-wind
+                  void
+                  (λ ()
+                    (put! r "data/root" "r\n")
+                    (put! r "tools/g.rkt" "g\n")
+                    (for ([i 4])
+                      (define p (format "gen/c~a" i))
+                      (put! r p (format "~a\n" i))
+                      (record-artifact! r #:path p #:stage 'c #:generator "tools/g.rkt"
+                                        #:generator-version "1"
+                                        #:inputs (list (if (zero? i) "data/root" (format "gen/c~a" (sub1 i))))))
+                    (put! r "data/root" "changed\n")
+                    (for/list ([i (cdr (assq 'items (cdr (check-root r))))])
+                      (list (cadr (assq 'path i)) (cadr (assq 'status i)) (cadr (assq 'detail i)))))
+                  (λ () (delete-directory/files r)))))
+   ;; gen/ 之外的 *.gen.* 也查；隐藏目录、compiled、node_modules 跳过
+   (check-case "check/unregistered-outside-gen" 'component
+               (append all-ok '(("src/foo.gen.rkt" unregistered)))
+               (λ () (with-project
+                      (λ (r)
+                        (for ([rel '("src/foo.gen.rkt" ".git/x.gen.rkt" "src/compiled/y.gen.zo"
+                                     "node_modules/z.gen.js" "src/plain.rkt")])
+                          (put! r rel "x\n"))
+                        (statuses (check-root r))))))
+   ;; 路径写法不同但指向同一文件：规范化后与原条目同 path，索引中只有 3 条，检查全 ok
+   (check-case "record/normalizes-paths" 'component
+               '("gen/l1/api.rktd" "tools/g1.rkt" (("data/s.rktd")) 3 #t)
+               (λ () (with-project
+                      (λ (r)
+                        (define e (record-artifact! r #:path "./gen/l1/api.rktd" #:stage 'l1-api
+                                                    #:generator (path->string (build-path r "tools/g1.rkt"))
+                                                    #:generator-version "1.0"
+                                                    #:inputs '("data/../data/s.rktd")))
+                        (define idx (manifest-index (read-manifest r)))
+                        (list (entry-path e) (car (entry-ref e 'generator))
+                              (map (λ (i) (list (car i))) (entry-ref e 'inputs))
+                              (index-count idx)
+                              (equal? (statuses (check-root r)) all-ok))))))
+   (check-case "check-case/unreadable-actual" 'component '(error #f #t)
+               (λ ()
+                 (define c (check-case "inner" 'unit 1 (λ () car)))
+                 (list (cadr (assq 'status c)) (cadr (assq 'actual c))
+                       (regexp-match? #rx"不可 read" (cadr (assq 'diag c))))))
+   (check-case "write-report!/rejects-unreadable" 'component '(raised #f)
+               (λ ()
+                 (define d (make-temporary-directory "htgp-test-~a"))
+                 (dynamic-wind
+                  void
+                  (λ ()
+                    (define rep (report-datum "s" (list `((id "a") (level unit) (status pass)
+                                                          (expected 1) (actual ,car) (diag #f)))))
+                    (list (with-handlers ([exn:fail:contract? (λ (_) 'raised)])
+                            (write-report! rep d "r"))
+                          (file-exists? (build-path d "r.rktd"))))
+                  (λ () (delete-directory/files d)))))
    (check-case "check/unregistered" 'component
                (append all-ok '(("gen/l1/extra.rktd" unregistered)))
                (λ () (with-project (λ (r) (put! r "gen/l1/extra.rktd" "x\n")
@@ -240,6 +342,11 @@
                         (define res (racket-run "" (path->string checker) (path->string r)))
                         (define d (read (open-input-string (cadr res))))
                         (list (car res) (car d) (assq 'modified (cdr (assq 'summary (cdr d)))))))))
+   (check-case "checker-cli/usage" 'pipeline '(2 #t 2)
+               (λ ()
+                 (define a (racket-run "" (path->string checker)))
+                 (define b (racket-run "" (path->string checker) "/nonexistent/htgp"))
+                 (list (car a) (regexp-match? #rx"用法" (caddr a)) (car b))))
    ;; 2000 级链：输出被截断，总数保留，stderr 不超过 4 KB
    (check-case "hook/long-chain-capped" 'pipeline '(2 1 ("data/root") 2000 10 #t)
                (λ ()

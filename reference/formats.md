@@ -19,15 +19,19 @@
 ```racket
 (test-report
  (suite "name")
- (meta (commit "…"|#f) (dirty #t|#f) (racket "9.3.38") (vm chez-scheme)
-       (os macosx) (arch aarch64) (date "2026-12-19T19:01:21") (total-ms N))   ; 可省略
  (summary (pass N) (fail N) (error N) (skip N))
  (levels (unit (pass N) …) (component …) (pipeline …) (project …))
  (cases
-  ((id "a/b") (level unit) (status pass|fail|error|skip) (ms 0.12)
-   (expected <datum>) (actual <datum>) (diag #f|"text"))
-  …))
+  ((id "a/b") (level unit) (status pass|fail|error|skip)
+   (expected <datum>) (actual <datum>) (diag #f|"text"))   ; skip 时 diag 为原因
+  …)
+ ;; 以下每次运行都会变；report-stable 去掉它们后可 diff
+ (meta (commit "…"|#f) (dirty #t|#f) (racket "9.3.38") (vm chez-scheme)
+       (os macosx) (arch aarch64) (date "2026-12-19T19:01:21") (total-ms N))   ; 可省略
+ (timing ("a/b" 0.12) …))                                  ; 各用例毫秒
 ```
+
+适配器可以在用例记录里带 `(ms N)`，`report-datum` 会把它移到 timing。
 
 层级固定为 `unit` / `component` / `pipeline` / `project`，对应纯计算层 / 组件层 / 编排层 / 全项目。
 
@@ -38,6 +42,7 @@
  (summary (ok N) (modified N) (stale N) (missing N) (unregistered N)
           (superseded N))   ; 被同 path 后续条目覆盖的旧条目数，>0 时可 compact
  (items ((path "gen/…") (status ok|modified|stale|missing|unregistered) (detail <rel-path> …)) …))
+;; detail：missing 为缺失的文件；stale 为哈希变了的直接依赖，或非 ok 的上游登记产物
 ```
 
 ## blocked-edit（hook 写到 stderr，exit 2）

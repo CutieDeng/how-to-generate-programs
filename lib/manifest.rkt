@@ -17,7 +17,7 @@
 (provide manifest-rel manifest-lock-rel manifest-internal-path?
          current-manifest-lock-max-delay
          parse-manifest-bytes
-         generated-path?
+         generated-path? normalize-rel
          entry-ref entry-path entry-deps
          manifest-index index-ref index-count index-entries
          trace
@@ -63,6 +63,22 @@
 (define (generated-path? rel)
   (or (string-prefix? rel "gen/")
       (regexp-match? #rx"(^|/)[^/]+[.]gen[.][^/]+$" rel)))
+
+;; 项目相对路径规范化（纯字符串运算，不访问文件系统）：
+;; 去掉 "." 和空段，消解 ".."；以 / 开头、越出项目根或为空时报错。
+;; record-artifact! 写入前对所有路径做此规范化，manifest 中同一文件只有一种写法。
+(define (normalize-rel rel)
+  (when (or (string=? rel "") (char=? (string-ref rel 0) #\/))
+    (raise-arguments-error 'normalize-rel "需要非空的项目相对路径" "path" rel))
+  (define segs
+    (for/fold ([acc '()]) ([s (in-list (string-split rel "/" #:trim? #f))])
+      (cond [(member s '("" ".")) acc]
+            [(equal? s "..")
+             (when (null? acc) (raise-arguments-error 'normalize-rel "路径越出项目根" "path" rel))
+             (cdr acc)]
+            [else (cons s acc)])))
+  (when (null? segs) (raise-arguments-error 'normalize-rel "路径指向项目根本身" "path" rel))
+  (string-join (reverse segs) "/"))
 
 (define (entry-ref e k)
   (define p (assq k e))
@@ -124,7 +140,7 @@
 
 (define (rel-path root file)
   (string-join (map path->string
-                    (explode-path (find-relative-path (simplify-path root)
+                    (explode-path (find-relative-path (simplify-path (path->complete-path root))
                                                       (simplify-path (path->complete-path file)))))
                "/"))
 
@@ -157,14 +173,21 @@
    #:delay 0.002
    #:max-delay (current-manifest-lock-max-delay)))
 
-;; 供生成器调用：登记一个已写出的产物（路径均为项目相对路径）。
+;; 供生成器调用：登记一个已写出的产物。
+;; 路径可为项目相对路径（"./a"、"a/../b" 等写法会被规范化）或项目内的绝对路径；越出项目根时报错。
 ;; 哈希在锁外算；锁内只追加一行，与 manifest 大小无关。
 (define (record-artifact! root
-                          #:path path
+                          #:path path0
                           #:stage stage
-                          #:generator gen-path
+                          #:generator gen-path0
                           #:generator-version ver
-                          #:inputs inputs)
+                          #:inputs inputs0)
+  (define (to-rel p)
+    (define s (if (path? p) (path->string p) p))
+    (normalize-rel (if (absolute-path? s) (rel-path root s) s)))
+  (define path (to-rel path0))
+  (define gen-path (to-rel gen-path0))
+  (define inputs (map to-rel inputs0))
   (define (h rel) (file-sha256 (build-path root rel)))
   (define entry
     `((path ,path)

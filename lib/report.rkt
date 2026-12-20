@@ -3,13 +3,23 @@
 ;; 格式见 reference/formats.md。其他语言的测试框架通过适配器输出同一 datum。
 (require racket/list racket/string racket/pretty racket/file racket/fixnum racket/date
          "proc.rkt")
-(provide check-case summarize report-datum report->markdown write-report! report-failed?
+(provide check-case skip-case readable-datum?
+         summarize report-datum report-stable report->markdown write-report! report-failed?
          collect-meta)
 
 (define levels '(unit component pipeline project))
 (define statuses '(pass fail error skip))
 
+;; v 经 write 再 read 后与自身 equal?（procedure、非 prefab struct、void、path 等不满足）。
+;; 不处理带环数据。
+(define (readable-datum? v)
+  (with-handlers ([exn:fail? (λ (_) #f)])
+    (define in (open-input-string (format "~s" v)))
+    (define r (read in))
+    (and (eof-object? (read in)) (equal? r v))))
+
 ;; 运行一个用例。actual-thunk 返回实际值（须为可 read 回来的 datum）。
+;; expected 或 actual 不可回读时记为 error，actual 置 #f，诊断里给出其打印形式。
 ;; #:timeout 取 lib/proc.rkt 的分级（默认 standard）或秒数；超时记为 error，诊断写明秒数。
 ;; 超时的用例线程被 kill-thread，其 dynamic-wind 清理不会执行（临时目录可能残留）。
 (define (check-case id level expected actual-thunk
@@ -24,7 +34,12 @@
                  (with-handlers ([(λ (_) #t)
                                   (λ (e) (list 'error #f (if (exn? e) (exn-message e) (format "~s" e))))])
                    (define a (actual-thunk))
-                   (list (if (same? expected a) 'pass 'fail) a #f))))))
+                   (cond
+                     [(not (readable-datum? expected))
+                      (list 'error #f (format "expected 不可 read 回读：~s" expected))]
+                     [(not (readable-datum? a))
+                      (list 'error #f (format "actual 不可 read 回读：~s" a))]
+                     [else (list (if (same? expected a) 'pass 'fail) a #f)]))))))
   (define secs (timeout-seconds tier))
   (define r
     (cond
@@ -34,6 +49,10 @@
   `((id ,id) (level ,level) (status ,(car r))
     (ms ,(/ (round (* 100 (- (current-inexact-milliseconds) t0))) 100.0))
     (expected ,expected) (actual ,(cadr r)) (diag ,(caddr r))))
+
+;; 跳过的用例：reason 为字符串，写入 diag
+(define (skip-case id level reason)
+  `((id ,id) (level ,level) (status skip) (ms 0.0) (expected #f) (actual #f) (diag ,reason)))
 
 ;; 运行环境元数据。dir 为被测仓库目录；git 不可用或不在仓库中时 commit/dirty 为 #f。
 (define (collect-meta dir #:total-ms [total-ms #f])
@@ -83,14 +102,23 @@
             (cons l (counts (λ (i) (fxvector-ref grid (fx+ (fx* li 4) i))))))))
 
 ;; meta：collect-meta 的结果，或 #f（不带元数据）
+;; 每次运行都会变的内容（meta、各用例耗时）放在末尾的 meta / timing 节；
+;; cases 里不含 ms，同样的代码和输入产出同样的 suite/summary/levels/cases。
 (define (report-datum suite cases #:meta [meta #f])
   (define-values (total per-level) (summarize cases))
   `(test-report
     (suite ,suite)
-    ,@(if meta (list meta) '())
     (summary ,@total)
     (levels ,@per-level)
-    (cases ,@cases)))
+    (cases ,@(for/list ([c (in-list cases)])
+               (filter (λ (kv) (not (eq? (car kv) 'ms))) c)))
+    ,@(if meta (list meta) '())
+    (timing ,@(for/list ([c (in-list cases)] #:when (assq 'ms c))
+                (list (field c 'id) (field c 'ms))))))
+
+;; 去掉 meta 和 timing，只留确定性部分，用于两次运行之间 diff
+(define (report-stable rep)
+  (cons (car rep) (filter (λ (sec) (not (memq (car sec) '(meta timing)))) (cdr rep))))
 
 (define (report-failed? rep)
   (define s (cdr (assq 'summary (cdr rep))))
@@ -103,7 +131,7 @@
   (define (row name counts)
     (format "| ~a | ~a |" name
             (string-join (for/list ([s (in-list statuses)]) (format "~a" (cadr (assq s counts)))) " | ")))
-  (define bad (filter (λ (c) (memq (field c 'status) '(fail error))) (sec 'cases)))
+  (define bad (filter (λ (c) (memq (field c 'status) '(fail error skip))) (sec 'cases)))
   (define meta (assq 'meta body))
   (string-join
    (append
@@ -117,18 +145,23 @@
     (list "| 层级 | pass | fail | error | skip |"
           "|---|---|---|---|---|")
     (for/list ([l (in-list (sec 'levels))]) (row (car l) (cdr l)))
-    (list (row "**合计**" (sec 'summary)) "" "## 失败明细" "")
+    (list (row "**合计**" (sec 'summary)) "" "## 失败与跳过明细" "")
     (if (null? bad)
         (list "无")
         (for/list ([c (in-list bad)])
-          (format "- `~a` [~a/~a] 期望 `~s` 实际 `~s`~a"
-                  (field c 'id) (field c 'level) (field c 'status)
-                  (field c 'expected) (field c 'actual)
-                  (if (field c 'diag) (format " 诊断：~a" (field c 'diag)) "")))))
+          (if (eq? (field c 'status) 'skip)
+              (format "- `~a` [~a/skip] 原因：~a" (field c 'id) (field c 'level) (field c 'diag))
+              (format "- `~a` [~a/~a] 期望 `~s` 实际 `~s`~a"
+                      (field c 'id) (field c 'level) (field c 'status)
+                      (field c 'expected) (field c 'actual)
+                      (if (field c 'diag) (format " 诊断：~a" (field c 'diag)) ""))))))
    "\n"))
 
-;; 写 <dir>/<name>.rktd 与 <dir>/<name>.md
+;; 写 <dir>/<name>.rktd 与 <dir>/<name>.md。
+;; 整份报告不可 read 回读时报错、不写文件（适配器产出的 cases 也经过这一步）。
 (define (write-report! rep dir name)
+  (unless (readable-datum? rep)
+    (raise-arguments-error 'write-report! "报告含不可 read 回读的值" "suite" (assq 'suite (cdr rep))))
   (make-directory* dir)
   (call-with-output-file (build-path dir (string-append name ".rktd")) #:exists 'truncate
     (λ (o) (pretty-write rep o)))

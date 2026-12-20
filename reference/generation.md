@@ -7,10 +7,12 @@
 
 ## 生成产物
 - 路径约定：`gen/**` 或 `*.gen.*` 即生成产物。
-- 登记：Racket 生成器 `(require "<skill>/lib/manifest.rkt")`，写完文件后调用 `record-artifact!`；流水线最后调用一次 `compact-manifest!`。写操作持文件锁，生成器可以并行。
+- 登记：Racket 生成器 `(require "<skill>/lib/manifest.rkt")`，写完文件后调用 `record-artifact!`；流水线最后调用一次 `compact-manifest!`。写操作持文件锁，生成器可以并行。路径经 `normalize-rel` 规范化（`./a`、`a/../b` 只留一种写法，越出项目根报错），项目内的绝对路径也接受。
 - 非 Racket 生成器：在项目里写桥接器（属于项目代码，不放进本 skill），例如让生成器输出产物清单 datum，再由项目内的 Racket 脚本逐条 `record-artifact!`。
 - 多级：输入和生成器本身都可以是生成产物；沿 manifest 可追到手写源头，改源头后重跑。
-- 检查：`racket <skill>/bin/check-manifest.rkt <项目根>`，报 modified / stale / missing / unregistered，有非 ok 项时 exit 1。放在流水线最后一级。
+- 检查：`racket <skill>/bin/check-manifest.rkt <项目根>`，报 modified / stale / missing / unregistered，有非 ok 项时 exit 1，用法错误 exit 2。放在流水线最后一级。
+  - stale 会传递：上游登记产物非 ok 时，下游也记为 stale，detail 列出上游路径。
+  - unregistered 扫描整个项目里的 `gen/**` 和 `*.gen.*`，跳过隐藏目录、`compiled`、`node_modules`；`check-root` 的 `#:skip-dir?` 可改。
 - 项目提交 `gen/` 时，把 `gen/manifest.rktd.lock` 加进 `.gitignore`。
 
 ## hook（可选）

@@ -1,7 +1,12 @@
 # 测试
 
 ## 驱动
-- 测试驱动用 Racket 写。`lib/report.rkt`：`check-case` 产出用例记录，`report-datum` 汇总，`collect-meta` 收集元数据（commit、dirty、Racket 版本、平台、日期、总耗时），`write-report!` 写 `.rktd` 和由它生成的 `.md`。
+- 测试驱动用 Racket 写。`lib/report.rkt`：
+  - `check-case` 产出用例记录；expected 或 actual 不能 `read` 回读（procedure、struct、void、path、可变 hash 等）时记为 error。
+  - `skip-case id level 原因` 产出 skip 记录；跳过必须写原因，报告逐条列出。
+  - `report-datum` 汇总；`collect-meta` 收集元数据（commit、dirty、Racket 版本、平台、日期、总耗时）。
+  - `write-report!` 写 `.rktd` 和由它生成的 `.md`；整份报告不可回读时报错、不写文件。
+- 报告的确定性部分（suite、summary、levels、cases）与每次运行都变的部分（末尾的 meta、timing）分开；比较两次运行用 `report-stable` 去掉后者再 diff。
 - 纯计算层用表驱动或性质测试；生成器用 golden 产物比对。
 - 判定只看结构化结果（退出码、datum），不 grep 文本输出。
 
