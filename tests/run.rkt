@@ -143,6 +143,12 @@
                         (cdr (assq 'timing (cdr r1)))
                         (equal? (report-stable r1) (report-stable r2))
                         (map car (cdr r1)))))
+    (check-case "readable-datum?/cyclic" 'unit #t
+                (λ () (define v (vector 1 #f)) (vector-set! v 1 v) (readable-datum? v)))
+    (check-case "report/markdown-diag-one-line" 'unit #t
+                (λ () (regexp-match? #rx"原因：a / b"
+                                     (report->markdown
+                                      (report-datum "s" (list (skip-case "x" 'unit "a\nb")))))))
     (check-case "report/markdown-lists-skip" 'unit '((skip 1) #t #t)
                 (λ ()
                   (define rep (report-datum "s" (list (skip-case "x/y" 'unit "需要 GPU"))))
@@ -150,6 +156,35 @@
                   (list (assq 'skip (cdr (assq 'summary (cdr rep))))
                         (regexp-match? #rx"x/y" md)
                         (regexp-match? #rx"需要 GPU" md)))))))
+
+;; 在只含 t.rkt 的临时项目里运行 f
+(define (with-empty-project f)
+  (define r (make-temporary-directory "htgp-test-~a"))
+  (dynamic-wind void
+                (λ () (put! r "t.rkt" "t\n") (f r))
+                (λ () (delete-directory/files r))))
+
+(define (rec! r p . inputs)
+  (record-artifact! r #:path p #:stage 's #:generator "t.rkt" #:generator-version "1" #:inputs inputs))
+
+(define (items rep)
+  (for/list ([i (cdr (assq 'items (cdr rep)))])
+    (list* (cadr (assq 'path i)) (cadr (assq 'status i)) (cdr (assq 'detail i)))))
+
+;; 模拟写者中途退出：在 manifest 末尾追加不带换行的内容
+(define (append-raw! r str)
+  (call-with-output-file (build-path r manifest-rel) #:exists 'append
+    (λ (o) (write-string str o))))
+
+(define sh (find-executable-path "sh"))
+;; 后台孙进程 1 秒后写文件；运行 f 后等到它本应写完，返回 (list (f 的结果) 文件是否存在)
+(define (grandchild-probe f)
+  (with-empty-project
+   (λ (r)
+     (define mark (path->string (build-path r "mark")))
+     (define v (f (list "-c" (format "(sleep 1; echo x > '~a') & wait" mark))))
+     (sleep 1.3)
+     (list v (file-exists? mark)))))
 
 (define all-ok
   '(("gen/l1/api.rktd" ok) ("gen/l2/client.rkt" ok) ("gen/meta/g2.rkt" ok)))
@@ -223,6 +258,88 @@
                               (map (λ (i) (list (car i))) (entry-ref e 'inputs))
                               (index-count idx)
                               (equal? (statuses (check-root r)) all-ok))))))
+   ;; a、b 成环，a 另依赖 stale 的 x；c 在环的下游
+   (check-case "check/cycle" 'component
+               '(("gen/a" cycle "gen/b") ("gen/b" cycle "gen/a")
+                 ("gen/c" stale "gen/b") ("gen/self" cycle "gen/self") ("gen/x" stale "src"))
+               (λ () (with-empty-project
+                      (λ (r)
+                        (put! r "src" "1\n")
+                        (for ([p '("gen/a" "gen/b" "gen/c" "gen/self" "gen/x")]) (put! r p p))
+                        (rec! r "gen/x" "src")
+                        (rec! r "gen/a" "gen/b" "gen/x")
+                        (rec! r "gen/b" "gen/a")
+                        (rec! r "gen/c" "gen/b")
+                        (rec! r "gen/self" "gen/self")
+                        (put! r "src" "2\n")
+                        (items (check-root r))))))
+   (check-case "check/invalid-entry" 'component
+               '(("gen/a" invalid generator) ("gen/b" invalid inputs output-hash) ("gen/c" stale "gen/a"))
+               (λ () (with-empty-project
+                      (λ (r)
+                        (put! r "gen/a" "a")
+                        (put! r "gen/c" "c")
+                        (define e (rec! r "gen/a"))
+                        (rec! r "gen/c" "gen/a")
+                        (append-raw! r (format "~s\n~s\n"
+                                               `((path "gen/a") (stage s) (generator "none.rkt" "1") (inputs)
+                                                 ,(assq 'output-hash e))
+                                               '((path "gen/b") (stage s) (generator "t.rkt" 1 "h") (inputs ("src")))))
+                        (items (check-root r))))))
+   ;; 目录符号链接（自环、指向项目外）不进入，不重复报告
+   (check-case "check/ignores-dir-symlinks" 'component '(("src/q.gen.c" unregistered))
+               (λ () (with-empty-project
+                      (λ (out)
+                        (put! out "z.gen.c" "")
+                        (with-empty-project
+                         (λ (r)
+                           (put! r "src/q.gen.c" "")
+                           (make-file-or-directory-link r (build-path r "src/l1"))
+                           (make-file-or-directory-link r (build-path r "src/l2"))
+                           (make-file-or-directory-link out (build-path r "src/ext"))
+                           (items (check-root r))))))))
+   ;; 半行之后再登记两次：半行被截掉，manifest 可读，条目不拼接
+   (check-case "record/repairs-torn-tail" 'component '("gen/a" "gen/b" "gen/a")
+               (λ () (with-empty-project
+                      (λ (r)
+                        (put! r "gen/a" "a")
+                        (put! r "gen/b" "b")
+                        (rec! r "gen/a")
+                        (append-raw! r "((path \"gen/b\") (stage s) (gen")
+                        (rec! r "gen/b")
+                        (rec! r "gen/a")
+                        (map entry-path (read-manifest r))))))
+   ;; 末尾是完整条目、只缺换行：保留该条目
+   (check-case "record/keeps-complete-tail" 'component '("gen/x" "gen/a")
+               (λ () (with-empty-project
+                      (λ (r)
+                        (put! r "gen/a" "a")
+                        (put! r "gen/manifest.rktd" "((path \"gen/x\"))")
+                        (rec! r "gen/a")
+                        (map entry-path (read-manifest r))))))
+   (check-case "record/rejects-outside-root" 'component '(#t #t)
+               (λ () (with-empty-project
+                      (λ (r)
+                        (for/list ([p '("/etc/hosts" "../x")])
+                          (with-handlers ([exn:fail:contract? (λ (e) (regexp-match? #rx"越出项目根" (exn-message e)))])
+                            (rec! r p)))))))
+   ;; compact 用的临时文件名由 racket/file 决定；它改名时此用例失败
+   (check-case "manifest-internal-path?/real-tmp-name" 'component #t
+               (λ () (with-empty-project
+                      (λ (r)
+                        (put! r "gen/a" "a")
+                        (call-with-atomic-output-file
+                         (build-path r "gen/a")
+                         (λ (_o tmp) (manifest-internal-path? (rel-path r tmp))))))))
+   ;; expected 不可回读：记 error，记录里置 #f，整份报告仍能写出
+   (check-case "check-case/unreadable-expected" 'component '(error #f #t #t)
+               (λ () (with-empty-project
+                      (λ (r)
+                        (define c (check-case "inner" 'unit void (λ () 1)))
+                        (write-report! (report-datum "s" (list c)) r "x")
+                        (list (cadr (assq 'status c)) (cadr (assq 'expected c))
+                              (regexp-match? #rx"expected 不可 read" (cadr (assq 'diag c)))
+                              (file-exists? (build-path r "x.rktd")))))))
    (check-case "check-case/unreadable-actual" 'component '(error #f #t)
                (λ ()
                  (define c (check-case "inner" 'unit 1 (λ () car)))
@@ -283,22 +400,51 @@
    (check-case "proc/unread-large-stdin" 'component 0
                (λ () (car (run-proc racket-exe '("-l" "racket/base" "-e" "(void)")
                                     #:stdin (make-string 300000 #\x) #:timeout 'quick))))
+   (check-case "proc/timeout-tiers" 'component '(5 30 120 1800 2.5 raised)
+               (λ () (append (map timeout-seconds '(probe quick standard long 2.5))
+                             (list (with-handlers ([exn:fail:contract? (λ (_) 'raised)])
+                                     (timeout-seconds 'forever))))))))
+
+;; 以等待为主、互不依赖的用例，各占一个线程并行运行；结果按书写顺序返回
+(define-syntax-rule (parallel-cases e ...)
+  (let* ([boxes (list (let ([b (box #f)]) (cons b (thread (λ () (set-box! b e))))) ...)])
+    (for/list ([b (in-list boxes)])
+      (thread-wait (cdr b))
+      (unbox (car b)))))
+
+(define waiting-cases
+  (parallel-cases
    ;; 超时：子进程 sleep 30 秒，1 秒超时 -> 'timeout，且 5 秒内返回
    (check-case "proc/timeout-kills" 'component '(timeout #t)
                (λ ()
                  (define t0 (current-inexact-milliseconds))
                  (define r (run-proc racket-exe '("-l" "racket/base" "-e" "(sleep 30)") #:timeout 1))
                  (list (car r) (< (- (current-inexact-milliseconds) t0) 5000))))
-   (check-case "proc/timeout-tiers" 'component '(5 30 120 1800 2.5 raised)
-               (λ () (append (map timeout-seconds '(probe quick standard long 2.5))
-                             (list (with-handlers ([exn:fail:contract? (λ (_) 'raised)])
-                                     (timeout-seconds 'forever))))))
    ;; check-case 自身超时：用例 sleep 5 秒，0.5 秒超时 -> error，诊断含「超时」
    (check-case "check-case/timeout" 'component '(error #t)
                (λ ()
                  (define c (check-case "inner" 'unit 1 (λ () (sleep 5) 1) #:timeout 0.5))
                  (list (cadr (assq 'status c))
-                       (regexp-match? #rx"超时" (cadr (assq 'diag c))))))))
+                       (regexp-match? #rx"超时" (cadr (assq 'diag c))))))
+   (check-case "proc/timeout-kills-grandchild" 'component '(timeout #f)
+               (λ () (grandchild-probe (λ (args) (car (run-proc sh args #:timeout 0.4))))))
+   (check-case "check-case/timeout-kills-subprocess-tree" 'component '(error #f)
+               (λ () (grandchild-probe
+                      (λ (args) (cadr (assq 'status (check-case "inner" 'unit 1 (λ () (run-proc sh args))
+                                                                #:timeout 0.4)))))))
+   ;; 组长先退出、后代占着 stdout：仍按时返回，并给出已读到的输出
+   (check-case "proc/timeout-covers-held-pipe" 'component '(timeout "hi\n" #t)
+               (λ ()
+                 (define t0 (current-inexact-milliseconds))
+                 (define r (run-proc sh '("-c" "sleep 4 & echo hi") #:timeout 0.5))
+                 (list (car r) (cadr r) (< (- (current-inexact-milliseconds) t0) 2500))))
+   (check-case "check-case/timeout-runs-cleanup" 'component '(error #t)
+               (λ ()
+                 (define cleaned #f)
+                 (define c (check-case "inner" 'unit 1
+                                       (λ () (dynamic-wind void (λ () (sleep 5)) (λ () (set! cleaned #t))))
+                                       #:timeout 0.2))
+                 (list (cadr (assq 'status c)) cleaned)))))
 
 (define (edit-input root rel #:tool [tool "Edit"])
   (hasheq 'hook_event_name "PreToolUse" 'tool_name tool 'cwd (path->string root)
@@ -322,6 +468,18 @@
                       (λ (r)
                         (define res (hook-run (edit-input r "src/new.gen.rkt" #:tool "Write")))
                         (list (car res) (car (blocked-field (cadr res) 'reason)))))))
+   (check-case "hook/manifest-reasons" 'pipeline
+               '((2 manifest-internal #t) (2 manifest-unreadable #t) (0 #f #f))
+               (λ () (with-project
+                      (λ (r)
+                        (define (probe rel)
+                          (define res (hook-run (edit-input r rel)))
+                          (define d (cadr res))
+                          (list (car res) (and (pair? d) (car (blocked-field d 'reason)))
+                                (and (pair? d) (regexp-match? #rx"不要改用 Bash" (car (blocked-field d 'hint))))))
+                        (define internal (probe "gen/manifest.rktd"))
+                        (append-raw! r "((path \"gen/b\") (gen((path \"gen/a\"))\n")
+                        (list internal (probe "gen/l1/api.rktd") (probe "data/s.rktd"))))))
    (check-case "hook/relative-path-with-cwd" 'pipeline 2
                (λ () (with-project
                       (λ (r)
@@ -387,7 +545,7 @@
                        (f 'unique) (f 'ok) (f 'unregistered))))))
 
 (module+ main
-  (define cases (append unit-cases component-cases pipeline-cases))
+  (define cases (append unit-cases component-cases waiting-cases pipeline-cases))
   (define meta (collect-meta repo-dir #:total-ms (round (- (current-inexact-milliseconds) t-start))))
   (define rep (report-datum "how-to-generate-programs" cases #:meta meta))
   (write-report! rep report-dir "test-report")

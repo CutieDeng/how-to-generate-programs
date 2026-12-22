@@ -29,7 +29,7 @@ The skill is meant for everyday development, so it loads often. [SKILL.md](SKILL
 
 1. A path convention. Anything under `gen/` or named `*.gen.*` is generated.
 2. A manifest. After writing a file, a generator calls `record-artifact!`, which appends an entry to `gen/manifest.rktd` with the stage, the generator, input hashes and the output hash. `compact-manifest!` drops superseded entries once the pipeline is done. Inputs and even generators can be generated files themselves, so a file can be traced back through several stages to the hand-written sources.
-3. Enforcement. An optional `PreToolUse` hook blocks Claude's Edit and Write on generated paths, and its error message lists the source files to change instead. The hook can't see `sed -i` or a person editing in their own editor, so `bin/check-manifest.rkt` rehashes everything and reports files that are modified, stale, missing or unregistered.
+3. Enforcement. An optional `PreToolUse` hook blocks Claude's Edit and Write on generated paths, and its error message lists the source files to change instead. The hook can't see `sed -i` or a person editing in their own editor, so `bin/check-manifest.rkt` rehashes everything and reports files that are modified, stale, missing or unregistered, along with dependency cycles and incomplete entries.
 
 Register the hook per project, in the project's `.claude/settings.json`, once that project uses a manifest. Each call starts a Racket process, which costs tens of milliseconds, so registering it globally would slow down every edit in every project.
 
@@ -132,7 +132,7 @@ MIT. See [LICENSE](LICENSE).
 
 1. 路径约定。`gen/` 下的文件和名字形如 `*.gen.*` 的文件都算生成产物。
 2. manifest。生成器写完文件后调用 `record-artifact!`，往 `gen/manifest.rktd` 末尾追加一条：阶段、生成器、输入哈希、产物哈希。流水线跑完后调用 `compact-manifest!`，去掉被覆盖的旧条目。输入可以是别的生成产物，生成器本身也可以是生成出来的，所以一个文件能沿着多级一路追到手写的源头。
-3. 强制检查。可选的 `PreToolUse` hook 拦下 Claude 对生成路径的 Edit 和 Write，报错信息里直接列出应该去改哪些源文件。hook 看不到 `sed -i`，也看不到人在自己编辑器里的修改，所以另有 `bin/check-manifest.rkt` 重新算一遍哈希，报出被手改、已过期、缺失和未登记的文件。
+3. 强制检查。可选的 `PreToolUse` hook 拦下 Claude 对生成路径的 Edit 和 Write，报错信息里直接列出应该去改哪些源文件。hook 看不到 `sed -i`，也看不到人在自己编辑器里的修改，所以另有 `bin/check-manifest.rkt` 重新算一遍哈希，报出被手改、已过期、缺失和未登记的文件，以及依赖环和字段不全的条目。
 
 hook 按项目注册：某个项目用上 manifest 之后，写进那个项目的 `.claude/settings.json`。每次调用都要起一个 Racket 进程，耗时几十毫秒，全局注册会拖慢所有项目的每一次编辑。
 

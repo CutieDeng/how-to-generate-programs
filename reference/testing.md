@@ -11,7 +11,7 @@
 - 判定只看结构化结果（退出码、datum），不 grep 文本输出。
 
 ## 子进程与超时
-`lib/proc.rkt` 的 `run-proc`：不经 shell，stdin/stdout/stderr 各自用线程读写（不会因管道写满而死锁），超时后杀掉子进程，返回 `'timeout`。
+`lib/proc.rkt` 的 `run-proc`：不经 shell，stdin/stdout/stderr 各自用线程读写（不会因管道写满而死锁），超时后杀掉子进程所在的进程组（含孙进程），返回 `'timeout` 和已读到的输出。
 
 | 级别 | 秒 | 用途 |
 |---|---|---|
@@ -21,6 +21,7 @@
 | `long` | 1800 | 构建、完整流水线、基准 |
 
 `check-case` 也接受 `#:timeout`（默认 `standard`），超时记为 error。也可以直接传秒数。
+每个用例在独立 custodian 中运行，结束后回收它留下的线程、端口和子进程，所以用例之间不要共享在用例内部创建的这类资源。超时会先发 break，让 `dynamic-wind` 清理有最多 2 秒执行。
 
 ## 其他语言
 各语言的测试框架输出同一个 `test-report` datum，供元 agent 统一读取。适配器写在项目里，不放进本 skill。优先级：

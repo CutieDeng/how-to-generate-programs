@@ -1,8 +1,8 @@
 #lang racket/base
 ;; 子进程调用：不经 shell，stdout/stderr 并发读取，分级超时。
-;; 超时后杀掉子进程，返回状态 'timeout。
+;; 超时后杀掉子进程所在的进程组，返回状态 'timeout。
 (require racket/port)
-(provide timeout-tiers timeout-seconds run-proc run-proc/datum)
+(provide timeout-tiers timeout-seconds run-proc)
 
 ;; 超时分级（秒），按用途选：
 ;;   probe     状态探针：git rev-parse、版本查询、文件状态
@@ -18,40 +18,41 @@
         [else (raise-argument-error 'timeout-seconds "(or/c 'probe 'quick 'standard 'long positive-real?)" tier)]))
 
 ;; 运行 exe args...，stdin 写入 stdin-str 后关闭。
-;; 返回 (list status stdout stderr)，status 为退出码或 'timeout。
+;; 返回 (list status stdout stderr)，status 为退出码或 'timeout；超时时 stdout/stderr 是已读到的部分。
+;; 超时覆盖整个调用：进程退出、且 stdout/stderr 读完才算结束（孙进程占着管道时也会按时返回）。
+;; 子进程在自己的进程组里，超时或收到 break 时杀整个组，孙进程一并结束。两种杀不到的情况：
+;; 自己另建会话的后代；组长先正常退出、只剩后代占着管道的（返回 'timeout，后代继续运行）。
 (define (run-proc exe args #:stdin [stdin-str ""] #:timeout [tier 'quick])
-  (define-values (p out in err) (apply subprocess #f #f #f exe args))
-  (define out-box (box ""))
-  (define err-box (box ""))
-  (define t-out (thread (λ () (set-box! out-box (port->string out)))))
-  (define t-err (thread (λ () (set-box! err-box (port->string err)))))
+  (define deadline (+ (current-inexact-milliseconds) (* 1000.0 (timeout-seconds tier))))
+  (define-values (p out in err)
+    (parameterize ([subprocess-group-enabled #t]
+                   [current-subprocess-custodian-mode 'kill])
+      (apply subprocess #f #f #f exe args)))
+  (define out-str (open-output-string))
+  (define err-str (open-output-string))
+  (define readers (list (thread (λ () (copy-port out out-str)))
+                        (thread (λ () (copy-port err err-str)))))
   ;; stdin 也在线程里写：子进程不读 stdin 且内容超过管道缓冲时，主线程不会卡在写入上
-  (define t-in (thread (λ ()
-                         (with-handlers ([exn:fail? void]) ; 子进程先退出时写入失败，忽略
-                           (write-string stdin-str in))
-                         (with-handlers ([exn:fail? void])
-                           (close-output-port in)))))
-  (define finished (sync/timeout (timeout-seconds tier) p))
-  (cond
-    [finished
-     (thread-wait t-in)
-     (thread-wait t-out)
-     (thread-wait t-err)]
-    [else
-     (subprocess-kill p #t)
-     (subprocess-wait p)
-     ;; 孙进程可能仍持有管道，读线程最多再等 2 秒
-     (for ([t (list t-in t-out t-err)])
-       (unless (sync/timeout 2 (thread-dead-evt t))
-         (kill-thread t)))])
+  (define writer (thread (λ ()
+                           (with-handlers ([exn:fail? void]) ; 子进程先退出时写入失败，忽略
+                             (write-string stdin-str in))
+                           (with-handlers ([exn:fail? void])
+                             (close-output-port in)))))
+  (define (done-by-deadline? evt)
+    (and (sync/timeout (max 0 (/ (- deadline (current-inexact-milliseconds)) 1000.0)) evt) #t))
+  (define (kill-group!) (subprocess-kill p #t))
+  (define finished?
+    (with-handlers ([exn:break? (λ (e) (kill-group!) (raise e))])
+      (and (done-by-deadline? p)
+           (andmap (λ (t) (done-by-deadline? (thread-dead-evt t))) readers))))
+  (unless finished?
+    (kill-group!)
+    ;; 组被杀后管道通常立即关闭，两个读线程合计最多再等 0.5 秒收完已写出的内容
+    (let ([grace (alarm-evt (+ (current-inexact-milliseconds) 500.0))])
+      (for ([t (in-list readers)]) (sync grace (thread-dead-evt t)))))
+  (for-each kill-thread (cons writer readers))
   (close-input-port out)
   (close-input-port err)
-  (list (if finished (subprocess-status p) 'timeout) (unbox out-box) (unbox err-box)))
-
-;; 同 run-proc，stdout 按单个 datum 读回；读不出时为 #f
-(define (run-proc/datum exe args #:stdin [stdin-str ""] #:timeout [tier 'quick])
-  (define r (run-proc exe args #:stdin stdin-str #:timeout tier))
-  (list (car r)
-        (with-handlers ([exn:fail:read? (λ (_) #f)])
-          (let ([d (read (open-input-string (cadr r)))]) (if (eof-object? d) #f d)))
-        (caddr r)))
+  (list (if finished? (subprocess-status p) 'timeout)
+        (get-output-string out-str)
+        (get-output-string err-str)))

@@ -10,8 +10,8 @@
 (define levels '(unit component pipeline project))
 (define statuses '(pass fail error skip))
 
-;; v 经 write 再 read 后与自身 equal?（procedure、非 prefab struct、void、path 等不满足）。
-;; 不处理带环数据。
+;; v 经 write 再 read 后与自身 equal?。
+;; procedure、非 prefab struct、void、path、可变 hash 不满足；带环的 vector/box 满足（打印为 #0= 形式）。
 (define (readable-datum? v)
   (with-handlers ([exn:fail? (λ (_) #f)])
     (define in (open-input-string (format "~s" v)))
@@ -19,36 +19,50 @@
     (and (eof-object? (read in)) (equal? r v))))
 
 ;; 运行一个用例。actual-thunk 返回实际值（须为可 read 回来的 datum）。
-;; expected 或 actual 不可回读时记为 error，actual 置 #f，诊断里给出其打印形式。
+;; expected 或 actual 不可回读时记为 error，在记录中置 #f，诊断里给出其打印形式。
 ;; #:timeout 取 lib/proc.rkt 的分级（默认 standard）或秒数；超时记为 error，诊断写明秒数。
-;; 超时的用例线程被 kill-thread，其 dynamic-wind 清理不会执行（临时目录可能残留）。
+;; 每个用例在独立 custodian 中运行，结束后关闭：用例留下的线程、端口、子进程（含其进程组）都会回收，
+;; 所以用例之间不能共享在用例内部创建的这类资源。
+;; 超时先向用例线程发 break，最多等 2 秒让 dynamic-wind 清理执行（删临时目录等），再关闭 custodian。
 (define (check-case id level expected actual-thunk
                     #:same? [same? equal?]
                     #:timeout [tier 'standard])
-  (define t0 (current-inexact-milliseconds))
-  (define result (box #f))
-  (define th
-    (thread
-     (λ ()
-       (set-box! result
-                 (with-handlers ([(λ (_) #t)
-                                  (λ (e) (list 'error #f (if (exn? e) (exn-message e) (format "~s" e))))])
-                   (define a (actual-thunk))
-                   (cond
-                     [(not (readable-datum? expected))
-                      (list 'error #f (format "expected 不可 read 回读：~s" expected))]
-                     [(not (readable-datum? a))
-                      (list 'error #f (format "actual 不可 read 回读：~s" a))]
-                     [else (list (if (same? expected a) 'pass 'fail) a #f)]))))))
   (define secs (timeout-seconds tier))
+  (define t0 (current-inexact-milliseconds))
+  (define expected-ok? (readable-datum? expected))
+  (define result (box #f))
+  (define cust (make-custodian))
+  (define th
+    (parameterize ([current-custodian cust]
+                   [current-subprocess-custodian-mode 'kill]
+                   [subprocess-group-enabled #t])
+      (thread
+       (λ ()
+         (set-box! result
+                   (with-handlers ([(λ (_) #t)
+                                    (λ (e) (list 'error #f (if (exn? e) (exn-message e) (format "~s" e))))])
+                     (define a (actual-thunk))
+                     (cond
+                       [(not expected-ok?)
+                        (list 'error #f (format "expected 不可 read 回读：~s" expected))]
+                       [(not (readable-datum? a))
+                        (list 'error #f (format "actual 不可 read 回读：~s" a))]
+                       [else (list (if (same? expected a) 'pass 'fail) a #f)])))))))
   (define r
-    (cond
-      [(sync/timeout secs (thread-dead-evt th)) (unbox result)]
-      [else (kill-thread th)
-            (list 'error #f (format "超时：~a 秒" secs))]))
+    (dynamic-wind
+     void
+     (λ ()
+       (cond
+         [(sync/timeout secs (thread-dead-evt th))
+          (or (unbox result) (list 'error #f "用例线程被终止，没有结果"))]
+         [else
+          (break-thread th)
+          (sync/timeout 2 (thread-dead-evt th))
+          (list 'error #f (format "超时：~a 秒" secs))]))
+     (λ () (custodian-shutdown-all cust))))
   `((id ,id) (level ,level) (status ,(car r))
     (ms ,(/ (round (* 100 (- (current-inexact-milliseconds) t0))) 100.0))
-    (expected ,expected) (actual ,(cadr r)) (diag ,(caddr r))))
+    (expected ,(and expected-ok? expected)) (actual ,(cadr r)) (diag ,(caddr r))))
 
 ;; 跳过的用例：reason 为字符串，写入 diag
 (define (skip-case id level reason)
@@ -124,6 +138,9 @@
   (define s (cdr (assq 'summary (cdr rep))))
   (> (+ (cadr (assq 'fail s)) (cadr (assq 'error s))) 0))
 
+;; 诊断占 Markdown 列表的一行，换行替换为 " / "
+(define (one-line s) (string-join (string-split s #rx"[\r\n]+") " / "))
+
 ;; 人读版只由 datum 生成
 (define (report->markdown rep)
   (define body (cdr rep))
@@ -150,11 +167,11 @@
         (list "无")
         (for/list ([c (in-list bad)])
           (if (eq? (field c 'status) 'skip)
-              (format "- `~a` [~a/skip] 原因：~a" (field c 'id) (field c 'level) (field c 'diag))
+              (format "- `~a` [~a/skip] 原因：~a" (field c 'id) (field c 'level) (one-line (field c 'diag)))
               (format "- `~a` [~a/~a] 期望 `~s` 实际 `~s`~a"
                       (field c 'id) (field c 'level) (field c 'status)
                       (field c 'expected) (field c 'actual)
-                      (if (field c 'diag) (format " 诊断：~a" (field c 'diag)) ""))))))
+                      (if (field c 'diag) (format " 诊断：~a" (one-line (field c 'diag))) ""))))))
    "\n"))
 
 ;; 写 <dir>/<name>.rktd 与 <dir>/<name>.md。

@@ -22,24 +22,38 @@
   (define rel (and root (rel-path root file)))
   (cond
     [(not (and rel (generated-path? rel))) #f]
+    [(manifest-internal-path? rel)
+     (blocked rel 'manifest-internal #:hint "manifest 只能经 record-artifact! / compact-manifest! 写入")]
     [else
-     (define index (manifest-index (read-manifest root)))
-     (define e (index-ref index rel))
-     (define-values (roots via) (if e (trace index rel) (values '() '())))
-     (define unreg (filter generated-path? roots))
-     `(blocked-edit
-       (path ,rel)
-       (reason ,(if e 'generated-artifact 'unregistered-generated-path))
-       (stage ,(and e (car (entry-ref e 'stage))))
-       (roots-total ,(length roots))
-       (roots ,@(at-most max-roots roots))
-       (unregistered-in-chain-total ,(length unreg))
-       (unregistered-in-chain ,@(at-most max-roots unreg))
-       (via-total ,(length via))
-       (via ,@(at-most max-via via))
-       (hint ,(if e
-                  "修改 roots 中的手写数据或生成器，然后重跑流水线"
-                  "生成路径（gen/** 或 *.gen.*）只能由生成器写入并经 record-artifact! 登记")))]))
+     ;; manifest 损坏时仍按路径约定拦截；若当作脚本异常放行，保护会静默失效
+     (define entries (with-handlers ([exn:fail? exn-message]) (read-manifest root)))
+     (cond
+       [(string? entries)
+        (blocked rel 'manifest-unreadable
+                 #:hint (format "~a 无法解析（~a），无法追溯源头；修复或删除后重跑流水线" manifest-rel entries))]
+       [else
+        (define index (manifest-index entries))
+        (define e (index-ref index rel))
+        (define-values (roots via) (if e (trace index rel) (values '() '())))
+        (if e
+            (blocked rel 'generated-artifact #:stage (car (entry-ref e 'stage)) #:roots roots #:via via
+                     #:hint "修改 roots 中的手写数据或生成器，然后重跑流水线")
+            (blocked rel 'unregistered-generated-path
+                     #:hint "生成路径（gen/** 或 *.gen.*）只能由生成器写入并经 record-artifact! 登记"))])]))
+
+(define (blocked rel reason #:hint hint #:stage [stage #f] #:roots [roots '()] #:via [via '()])
+  (define unreg (filter generated-path? roots))
+  `(blocked-edit
+    (path ,rel)
+    (reason ,reason)
+    (stage ,stage)
+    (roots-total ,(length roots))
+    (roots ,@(at-most max-roots roots))
+    (unregistered-in-chain-total ,(length unreg))
+    (unregistered-in-chain ,@(at-most max-roots unreg))
+    (via-total ,(length via))
+    (via ,@(at-most max-via via))
+    (hint ,(string-append hint "。不要改用 Bash 或脚本直接改写该文件"))))
 
 (module+ main
   (with-handlers ([(λ (_) #t)

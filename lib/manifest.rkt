@@ -13,6 +13,9 @@
 ;;   读者（read-manifest、hook、检查器）不加锁：
 ;;     compact 经 rename 原子替换，读者看到旧文件或新文件；
 ;;     追加写可能被读者读到一半，read-manifest 丢弃末尾不完整的那一行。
+;;   崩溃恢复：写者持锁时若看到末尾没有换行，说明之前的写者中途退出（锁内不会有别的写者）。
+;;     末尾是完整 datum 就补换行，是半行就截掉，然后再写；否则新行会接在半行后面，整份 manifest 无法读取。
+;;     被截掉的登记不会被当作 ok：对应产物由检查器报 unregistered / modified / stale。
 (require racket/list racket/string racket/file racket/path racket/swisstable file/sha1)
 (provide manifest-rel manifest-lock-rel manifest-internal-path?
          current-manifest-lock-max-delay
@@ -43,21 +46,26 @@
 ;; 最后一个换行之前的内容严格解析（损坏即报错）；
 ;; 之后的尾部若能完整读出一个 datum 则收下（文件末尾缺换行），读不完整则视为并发追加中的半行，丢弃。
 (define (parse-manifest-bytes bs)
+  (define-values (head-end tail) (split-tail bs))
+  (append (read-all-datums (subbytes bs 0 head-end)) tail))
+
+(define (read-all-datums bs)
+  (define in (open-input-bytes bs))
+  (let loop ([acc '()])
+    (define d (read in))
+    (if (eof-object? d) (reverse acc) (loop (cons d acc)))))
+
+;; 返回 (values 最后一个换行之后的偏移 尾部完整的 datum 列表)；尾部是半行时列表为空
+(define (split-tail bs)
   (define last-nl
     (let loop ([i (sub1 (bytes-length bs))])
       (cond [(< i 0) #f]
             [(= (bytes-ref bs i) 10) i]
             [else (loop (sub1 i))])))
   (define head-end (if last-nl (add1 last-nl) 0))
-  (define (read-all in)
-    (let loop ([acc '()])
-      (define d (read in))
-      (if (eof-object? d) (reverse acc) (loop (cons d acc)))))
-  (define head (read-all (open-input-bytes (subbytes bs 0 head-end))))
-  (define tail
-    (with-handlers ([exn:fail:read? (λ (_) '())])
-      (read-all (open-input-bytes (subbytes bs head-end)))))
-  (append head tail))
+  (values head-end
+          (with-handlers ([exn:fail:read? (λ (_) '())])
+            (read-all-datums (subbytes bs head-end)))))
 
 ;; rel：以 "/" 分隔的项目相对路径
 (define (generated-path? rel)
@@ -138,8 +146,9 @@
        (define-values (up _n _m) (split-path dir))
        (loop (and (path? up) up))])))
 
+;; file 相对 root 的路径，以 "/" 分隔；file 在 root 之外时结果以 ".." 开头
 (define (rel-path root file)
-  (string-join (map path->string
+  (string-join (map (λ (seg) (case seg [(up) ".."] [(same) "."] [else (path->string seg)]))
                     (explode-path (find-relative-path (simplify-path (path->complete-path root))
                                                       (simplify-path (path->complete-path file)))))
                "/"))
@@ -173,6 +182,22 @@
    #:delay 0.002
    #:max-delay (current-manifest-lock-max-delay)))
 
+;; 修复末尾没有换行的 manifest，见文件头「崩溃恢复」。须持排他锁调用。
+;; 截断经原子替换完成，不加锁的读者不会看到中间状态。
+(define (repair-tail! f)
+  (define size (if (file-exists? f) (file-size f) 0))
+  (define last-byte
+    (and (> size 0)
+         (call-with-input-file f (λ (in) (file-position in (sub1 size)) (read-byte in)))))
+  (when (and last-byte (not (= last-byte 10)))
+    (define bs (file->bytes f))
+    (define-values (head-end tail) (split-tail bs))
+    (cond
+      [(pair? tail) (call-with-output-file f #:exists 'append newline)]
+      [else
+       (log-warning "manifest: 丢弃 ~a 末尾 ~a 字节的半行" f (- size head-end))
+       (call-with-atomic-output-file f (λ (out _tmp) (write-bytes bs out 0 head-end)))])))
+
 ;; 供生成器调用：登记一个已写出的产物。
 ;; 路径可为项目相对路径（"./a"、"a/../b" 等写法会被规范化）或项目内的绝对路径；越出项目根时报错。
 ;; 哈希在锁外算；锁内只追加一行，与 manifest 大小无关。
@@ -199,7 +224,9 @@
   (define f (build-path root manifest-rel))
   (with-manifest-lock
    root
-   (λ () (call-with-output-file f #:exists 'append (λ (out) (write-string line out)))))
+   (λ ()
+     (repair-tail! f)
+     (call-with-output-file f #:exists 'append (λ (out) (write-string line out)))))
   entry)
 
 ;; 去重（同 path 保留最后一条）并按 path 排序，原子重写。
@@ -209,6 +236,7 @@
   (with-manifest-lock
    root
    (λ ()
+     (repair-tail! (build-path root manifest-rel))
      (define entries (read-manifest root))
      (define kept (index-entries (manifest-index entries)))
      (call-with-atomic-output-file

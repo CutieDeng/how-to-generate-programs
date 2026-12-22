@@ -39,10 +39,13 @@
 
 ```racket
 (manifest-check
- (summary (ok N) (modified N) (stale N) (missing N) (unregistered N)
+ (summary (ok N) (modified N) (stale N) (missing N)
+          (cycle N) (invalid N) (unregistered N)
           (superseded N))   ; 被同 path 后续条目覆盖的旧条目数，>0 时可 compact
- (items ((path "gen/…") (status ok|modified|stale|missing|unregistered) (detail <rel-path> …)) …))
-;; detail：missing 为缺失的文件；stale 为哈希变了的直接依赖，或非 ok 的上游登记产物
+ (items ((path "gen/…") (status ok|modified|stale|missing|cycle|invalid|unregistered)
+         (detail <rel-path> …)) …))
+;; detail：missing 为缺失的文件；stale 为哈希变了的直接依赖，或非 ok 的上游登记产物；
+;;         cycle 为环内的直接依赖；invalid 为缺失或格式不对的字段名（符号）
 ```
 
 ## blocked-edit（hook 写到 stderr，exit 2）
@@ -50,7 +53,7 @@
 ```racket
 (blocked-edit
  (path "gen/l2/client.rkt")
- (reason generated-artifact|unregistered-generated-path)
+ (reason generated-artifact|unregistered-generated-path|manifest-internal|manifest-unreadable)
  (stage l2-client)
  (roots-total N)
  (roots "data/s.rktd" "tools/g1.rkt" …)          ; 应修改的手写源头，最多 20 项
